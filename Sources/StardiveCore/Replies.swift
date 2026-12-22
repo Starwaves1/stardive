@@ -46,10 +46,6 @@ public struct Bubble: Codable, Sendable, Equatable {
 public struct Replies: Sendable, Equatable {
     public enum Stay: Sendable, Equatable {
         case until(Date)
-        /// A question: until the user answers, Esc Esc, or its session ends.
-        case answered
-        /// A task's final reply: until the user speaks or moves the pointer `moveAway` from here.
-        case moved(from: CGPoint)
     }
 
     public struct Reply: Sendable, Equatable {
@@ -65,7 +61,6 @@ public struct Replies: Sendable, Equatable {
         }
     }
 
-    public static let moveAway: CGFloat = 100
     /// Every reply goes after this long, or sooner at Claude's next action or when the user speaks.
     public static let lifetime: TimeInterval = 10
     /// Claude's next action leaves the current reply this long, so a line said just before it can still be read.
@@ -73,6 +68,7 @@ public struct Replies: Sendable, Equatable {
 
     public static let windowTitle = "Stardive Replies"
     public static let listeningTitle = "Stardive Listening"
+    public static let cursorTitle = "Stardive Cursor"
 
     public private(set) var current: Reply?
     /// Owed to Claude with the next message: its last reply ran long.
@@ -87,7 +83,7 @@ public struct Replies: Sendable, Equatable {
 
     public static func readingTime(_ text: String) -> TimeInterval {
         let words = text.split(whereSeparator: \.isWhitespace).count
-        return max(3, 0.25 * Double(words))
+        return max(5, 0.25 * Double(words))
     }
 
     /// What the user sees asks them something, so it waits for their answer.
@@ -123,7 +119,7 @@ public struct Replies: Sendable, Equatable {
                         isNotice: true)
     }
 
-    /// The task's final answer stays until the user answers, speaks or moves away. When it repeats what is on screen,
+    /// The task's final answer stays for `lifetime`, or until the user speaks. When it repeats what is on screen,
     /// the bubble keeps its place.
     @discardableResult
     public mutating func finish(_ result: String, pointer: CGPoint, at now: Date) -> Int? {
@@ -133,16 +129,6 @@ public struct Replies: Sendable, Equatable {
         guard let current else { return words }
         self.current = Reply(bubble: current.bubble, stay: .until(now + Self.lifetime * settings.timeScale), source: current.source)
         return words
-    }
-
-    /// The pointer moved; a final reply goes once it is `moveAway` from where it was shown.
-    public func dismissed(byPointerAt p: CGPoint) -> Bool {
-        guard case .moved(let from)? = current?.stay else { return false }
-        return hypot(p.x - from.x, p.y - from.y) >= Self.moveAway
-    }
-
-    public mutating func pointerMoved(to p: CGPoint) {
-        if dismissed(byPointerAt: p) { current = nil }
     }
 
     public mutating func takeNote() -> String? {
@@ -168,9 +154,9 @@ public struct Replies: Sendable, Equatable {
         current = nil
     }
 
-    /// Screenshots for Claude leave out the reply and listening windows that this Stardive app owns.
+    /// Screenshots for Claude leave out the reply, listening and cursor windows that this Stardive app owns.
     public static func isHiddenFromClaude(title: String?, ownerPID: Int32?, stardivePID: Int32?) -> Bool {
-        [windowTitle, listeningTitle].contains(title) && ownerPID != nil && ownerPID == stardivePID
+        [windowTitle, listeningTitle, cursorTitle].contains(title) && ownerPID != nil && ownerPID == stardivePID
     }
 }
 
@@ -264,5 +250,54 @@ public enum BubbleLayout {
             hypot(max(r.minX - p.x, 0, p.x - r.maxX), max(r.minY - p.y, 0, p.y - r.maxY))
         }
         return screens.min { distance($0) < distance($1) } ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+    }
+}
+
+/// Where Claude last acted (its pointer's last point), kept briefly after its pointer hides so the reply that ends a task
+/// still lands on Claude's display.
+public struct AgentAnchor: Sendable, Equatable {
+    /// How long the point outlives its pointer: the final reply follows the hide within the same moment.
+    public static let grace: TimeInterval = 2
+
+    private var last: CGPoint?
+    private var hiddenAt: TimeInterval?
+
+    public init() {}
+
+    public mutating func moved(to point: CGPoint) {
+        (last, hiddenAt) = (point, nil)
+    }
+
+    /// Claude's pointer hid: its task ended or stopped. `now` is seconds on one clock.
+    public mutating func hidden(at now: TimeInterval) {
+        if last != nil, hiddenAt == nil { hiddenAt = now }
+    }
+
+    public func point(at now: TimeInterval) -> CGPoint? {
+        guard let hiddenAt else { return last }
+        return now - hiddenAt <= Self.grace ? last : nil
+    }
+}
+
+/// Replies go where the user will read them without covering the user's work: beside the user's pointer, unless Claude is working on
+/// another display, where they go beside Claude's last action instead.
+public enum ReplyAnchor {
+    /// `bubble` with a pointer placement (`.pointer`, or `.near` the user's pointer as `Replies.say` pins it, which carries no
+    /// tail) moved beside `agent` when that lies on a different display than the user's pointer. Other placements are Claude's
+    /// own choice and stay.
+    public static func place(_ bubble: Bubble, pointer: CGPoint, agent: CGPoint?, screens: [CGRect]) -> Bubble {
+        guard let agent else { return bubble }
+        let theirs: CGPoint
+        switch bubble.placement {
+        case .pointer: theirs = pointer
+        case .near(let pinned) where bubble.tail == nil: theirs = pinned
+        default: return bubble
+        }
+        guard let claudes = screens.first(where: { $0.contains(agent) }),
+              screens.first(where: { $0.contains(theirs) }) != claudes
+        else { return bubble }
+        var moved = bubble
+        moved.placement = .near(agent)
+        return moved
     }
 }

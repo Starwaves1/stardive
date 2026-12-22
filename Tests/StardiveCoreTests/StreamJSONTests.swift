@@ -151,3 +151,18 @@ struct SessionIDTests {
         #expect(args[args.firstIndex(of: "--mcp-config")! + 1].contains("plugin_playwright_playwright"))
     }
 }
+
+struct FastModeStatusTests {
+    @Test func aResultSaysWhetherFastModeRan() throws {
+        let fellBack = #"{"type":"result","subtype":"success","is_error":false,"result":"Done.","num_turns":1,"duration_ms":768,"result_index":0,"usage":{"input_tokens":2,"output_tokens":4,"service_tier":"standard","speed":"standard"},"modelUsage":{"claude-opus-5-5":{"inputTokens":1208,"outputTokens":21,"costUSD":0.0008}},"fast_mode_state":"off","fast_mode_disabled_reason":"extra_usage_disabled"}"#
+        let usage = try #require(StreamJSON.events(fromLine: fellBack).compactMap { if case .usage(let r) = $0 { r } else { nil } }.first)
+        let status = try #require(FastModeStatus(usage))
+        #expect(status == FastModeStatus(state: "off", disabledReason: "extra_usage_disabled", speed: "standard"))
+        #expect(!status.isOn)
+
+        let fast = #"{"type":"result","usage":{"speed":"fast"},"fast_mode_state":"on"}"#
+        let on = try #require(FastModeStatus(JSONDecoder().decode(JSONValue.self, from: Data(fast.utf8))))
+        #expect(on.isOn && on.disabledReason == nil && on.speed == "fast")
+        #expect(FastModeStatus(.object(["type": "result"])) == nil)
+    }
+}

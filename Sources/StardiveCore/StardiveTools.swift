@@ -17,7 +17,6 @@ public struct StardiveTools: Sendable {
     let settle: Duration
     let gatePoll: Duration
     let pauseLimit: Duration
-    let talkKeyHeld: @Sendable () -> Bool
     let log: @Sendable (String) -> Void
     let seen: SeenFrames
     let memory: MemoryStore?
@@ -25,15 +24,23 @@ public struct StardiveTools: Sendable {
     let onCall: Bool
     /// Overlay connection for subtasks, which can run for many minutes.
     let subtaskOverlay: any Overlay
+    /// Which apps ignore input posted to them alone, for this session.
+    let quiet: QuietInput
 
+    /// Input that changes the screen: each waits for it to settle before the screenshot.
     static let inputTools: Set<String> = ["click", "type", "key", "scroll", "drag", "open_app", "open_url"]
+    /// Tools that wait while the user talks and fail while a request waits for the user: input, and window moves that steal focus or switch Spaces.
+    static let gatedTools = inputTools.union(["move_window", "set_fullscreen"])
+    /// Characters typed between gate checks: about 100 ms at LiveDesktop's 8 ms a character.
+    static let typeChunk = 12
 
     public init(desktop: any Desktop, overlay: any Overlay, settle: Duration = .milliseconds(120),
                 gatePoll: Duration = .milliseconds(100), pauseLimit: Duration = .seconds(10),
-                talkKeyHeld: @escaping @Sendable () -> Bool = { false }, seen: SeenFrames = SeenFrames(),
+                seen: SeenFrames = SeenFrames(),
                 memory: MemoryStore? = MemoryStore(), subtaskOverlay: (any Overlay)? = nil, onCall: Bool = false,
-                log: @escaping @Sendable (String) -> Void) {
+                quiet: QuietInput = QuietInput(), log: @escaping @Sendable (String) -> Void) {
         self.onCall = onCall
+        self.quiet = quiet
         self.subtaskOverlay = subtaskOverlay ?? overlay
         self.seen = seen
         self.memory = memory
@@ -42,12 +49,11 @@ public struct StardiveTools: Sendable {
         self.settle = settle
         self.gatePoll = gatePoll
         self.pauseLimit = pauseLimit
-        self.talkKeyHeld = talkKeyHeld
         self.log = log
     }
 
     public static let definitions: [JSONValue] = [
-        tool("screenshot", "Capture a display: by default the one holding the frontmost window. Coordinates for other tools are pixels in the latest screenshot, on its display.",
+        tool("screenshot", "Capture a display: by default the one holding the window you're working in (else the frontmost window). Coordinates for other tools are pixels in the latest screenshot, on its display.",
              ["display": displayParam], []),
         tool("displays", "List the displays: id, name, frame in points, scale, and which holds the frontmost window.", [:], []),
         tool("windows", "List on-screen windows (optionally one app's): app, title, bounds, display, full screen.",
@@ -80,7 +86,7 @@ public struct StardiveTools: Sendable {
             "from_x": number("start x"), "from_y": number("start y"),
             "to_x": number("end x"), "to_y": number("end y"),
         ], ["from_x", "from_y", "to_x", "to_y"]),
-        tool("open_app", "Open or bring forward an app by name, e.g. \"TextEdit\".",
+        tool("open_app", "Open an app by name, e.g. \"TextEdit\", without taking the user's keyboard focus; your typing and keys then go to it.",
              ["name": .object(["type": "string"])], ["name"]),
         tool("open_url", "Open an http(s) URL in the default browser.", ["url": .object(["type": "string"])], ["url"]),
         tool("wait", "Wait, then take a screenshot. Actions already wait for the screen to settle; use this only for things that load slowly on purpose.",
@@ -152,12 +158,12 @@ public struct StardiveTools: Sendable {
         if name == "request_claude_code" { return await requestClaudeCode(args) }
         if name == "end_call" { return await endCall(args) }
         do {
-            if Self.inputTools.contains(name) { try await waitWhileHeTalks() }
+            if Self.gatedTools.contains(name) { try await waitWhileHeTalks() }
             var display = try await target(name, args)
             var summary = try await perform(name, args, &display)
             var settled: Settler.Outcome?
             if Self.inputTools.contains(name) {
-                let outcome = await desktop.settle(display: display.id)
+                let outcome = await desktop.settle(display: display.id, focus: await settleFocus(on: display.id))
                 settled = outcome
                 summary += ", " + Settler.describe(outcome)
             } else if ["draw_shape", "draw_text", "say", "clear_drawings"].contains(name) {
@@ -274,7 +280,25 @@ public struct StardiveTools: Sendable {
         }
         let usesCoordinates = ["x", "from_x", "tail_x"].contains { args[$0] != nil }
         if usesCoordinates, let last = seen.last()?.display, let shown = displays.first(where: { $0.id == last }) { return shown }
+        if name != "displays", let working = await quiet.liveTarget(desktop)?.displayID,
+           let shown = displays.first(where: { $0.id == working }) {
+            return shown
+        }
         return try await desktop.defaultDisplay()
+    }
+
+    /// The part of `display` whose changes an action's settle counts: Claude's window when it is there, so the user working
+    /// beside it doesn't look like motion; else nil, the frontmost window.
+    private func settleFocus(on display: UInt32) async -> CGRect? {
+        guard let target = await quiet.liveTarget(desktop), target.displayID == display else { return nil }
+        return target.bounds
+    }
+
+    /// Claude works in `app`'s frontmost window (the one titled `title`) from now on, when there is one.
+    private func aim(atApp app: String, title: String?) async -> TargetWindow? {
+        guard let window = await desktop.window(ofApp: app, title: title) else { return nil }
+        await quiet.aim(at: window, desktop)
+        return quiet.target
     }
 
     private func describe(_ d: DisplayInfo) -> String {
@@ -314,6 +338,7 @@ public struct StardiveTools: Sendable {
                 change = .fullscreen(on)
             }
             let window = try await desktop.change(window: app, title: args["title"]?.string, change)
+            if name == "move_window" { _ = await aim(atApp: app, title: args["title"]?.string ?? window.title) }
             let displays = try await desktop.displays()
             if let now = displays.first(where: { $0.id == window.display }) { display = now }
             return "now: \(describe(window, displays))"
@@ -322,18 +347,39 @@ public struct StardiveTools: Sendable {
             let point = try await map(x, y, display)
             let button = MouseButton(rawValue: args["button"]?.string ?? "left") ?? .left
             let count = min(max(args["count"]?.int ?? 1, 1), 3)
-            try await desktop.click(at: point, button: button, count: count)
-            return "click \(button.rawValue)\(count > 1 ? " x\(count)" : "") at (\(Int(x)), \(Int(y))) = pt (\(Int(point.x)), \(Int(point.y)))"
+            await showCursor(at: point, .click)
+            let route = try await quiet.click(desktop, at: point, button: button, count: count, display: display.id, log: log)
+            return "click \(button.rawValue)\(count > 1 ? " x\(count)" : "") at (\(Int(x)), \(Int(y))) = pt (\(Int(point.x)), \(Int(point.y))) (\(route.rawValue))"
         case "type":
             guard let text = args["text"]?.string, !text.isEmpty else { throw DesktopError("text is required") }
-            try await desktop.type(text)
-            return "typed \(text.count) characters"
+            let characters = Array(text)
+            let aim = await quiet.keyAim(desktop)
+            var typed = 0
+            var route: InputRoute?
+            while typed < characters.count {
+                if typed > 0 {
+                    let waited: Bool
+                    do { waited = try await waitWhileHeTalks() } catch {
+                        throw DesktopError("Typed \(typed) of \(characters.count) characters, then stopped. \(error)")
+                    }
+                    // The user's hold may have begun mid-chunk: the capture panel took focus and swallowed the rest of it.
+                    if waited {
+                        throw DesktopError("Typed up to \(typed) of \(characters.count) characters before the user started talking; some characters in the last chunk may have been dropped, so check the field before continuing.")
+                    }
+                }
+                let chunk = characters[typed..<min(typed + Self.typeChunk, characters.count)]
+                let went = try await quiet.type(desktop, String(chunk), aim: aim, log: log)
+                // A chunk that fell back to lending focus is what the call reports.
+                if route != .restore { route = went }
+                typed += chunk.count
+            }
+            return "typed \(characters.count) characters\(route.map { " (\($0.rawValue))" } ?? "")"
         case "key":
             let comboText = args["combo"]?.string ?? ""
             let combo: KeyCombo
             do { combo = try KeyCombo.parse(comboText) } catch { throw DesktopError(error.description) }
-            try await desktop.key(combo)
-            return "key \(comboText)"
+            let route = try await quiet.key(desktop, combo)
+            return "key \(comboText)\(route.map { " (\($0.rawValue))" } ?? "")"
         case "scroll":
             let (x, y) = (try num(args, "x"), try num(args, "y"))
             let point = try await map(x, y, display)
@@ -345,17 +391,25 @@ public struct StardiveTools: Sendable {
             case "right": (-amount, 0)
             default: throw DesktopError("direction must be up, down, left or right")
             }
-            try await desktop.scroll(at: point, dx: dx, dy: dy)
-            return "scroll \(args["direction"]?.string ?? "") \(amount) at (\(Int(x)), \(Int(y)))"
+            await showCursor(at: point, .scroll)
+            let route = try await quiet.scroll(desktop, at: point, dx: dx, dy: dy, display: display.id, log: log)
+            return "scroll \(args["direction"]?.string ?? "") \(amount) at (\(Int(x)), \(Int(y))) (\(route.rawValue))"
         case "drag":
             let from = try await map(try num(args, "from_x"), try num(args, "from_y"), display)
             let to = try await map(try num(args, "to_x"), try num(args, "to_y"), display)
-            try await desktop.drag(from: from, to: to)
-            return "drag pt (\(Int(from.x)), \(Int(from.y))) → (\(Int(to.x)), \(Int(to.y)))"
+            await showCursor(at: from, .dragStart)
+            let route = try await quiet.drag(desktop, from: from, to: to)
+            await showCursor(at: to, .dragEnd)
+            return "drag pt (\(Int(from.x)), \(Int(from.y))) → (\(Int(to.x)), \(Int(to.y))) (\(route.rawValue))"
         case "open_app":
             guard let app = args["name"]?.string, !app.isEmpty else { throw DesktopError("name is required") }
             try await desktop.openApp(app)
-            return "open app \(app)"
+            guard let window = await aim(atApp: app, title: nil) else {
+                quiet.forget()
+                return "Opened \(app), but couldn't find its window yet — click into it before typing"
+            }
+            if let id = window.displayID, let shown = try await desktop.displays().first(where: { $0.id == id }) { display = shown }
+            return "open app \(app), working in its window on \(describe(display))"
         case "open_url":
             guard let text = args["url"]?.string, let url = URL(string: text),
                   ["http", "https"].contains(url.scheme?.lowercased() ?? "")
@@ -367,7 +421,14 @@ public struct StardiveTools: Sendable {
                 }
             }
             try await desktop.openURL(url)
-            return "open url \(url.host() ?? "")"
+            let host = url.host() ?? ""
+            guard let window = await desktop.window(forURL: url) else {
+                quiet.forget()
+                return "Opened \(host), but couldn't find its browser window yet — click into it before typing"
+            }
+            await quiet.aim(at: window, desktop)
+            if let id = quiet.target?.displayID, let shown = try await desktop.displays().first(where: { $0.id == id }) { display = shown }
+            return "open url \(host), working in its browser window on \(describe(display))"
         case "draw_shape":
             let g = try await desktop.geometry(display: display.id)
             let start = try drawingPoint(args, "x", "y", g)
@@ -441,9 +502,11 @@ public struct StardiveTools: Sendable {
         }
     }
 
-    /// While the user holds the talk key, or the user's voice capture holds focus, input waits; after `pauseLimit` it fails.
-    /// No Stardive app to ask (a headless run) only leaves the key to check.
-    private func waitWhileHeTalks() async throws {
+    /// While the app says the user's voice holds input (talk key down, capture holding focus), input waits; after `pauseLimit`
+    /// it fails. A hold reason (a request waits for the user) fails it at once. No app to ask means no wait.
+    /// True when it waited.
+    @discardableResult
+    private func waitWhileHeTalks() async throws -> Bool {
         let deadline = ContinuousClock.now + pauseLimit
         var waited = false
         while true {
@@ -458,10 +521,15 @@ public struct StardiveTools: Sendable {
             try await Task.sleep(for: gatePoll)
         }
         if waited { log("waited while the user talked") }
+        return waited
+    }
+
+    /// Claude's own pointer goes where it acts. Only a picture: no app to show it never stops the action.
+    private func showCursor(at point: CGPoint, _ action: CursorAction) async {
+        _ = try? await overlay.send(.cursorMove(x: point.x, y: point.y, action: action))
     }
 
     private func gate() async -> (paused: Bool, reason: String?) {
-        if talkKeyHeld() { return (true, nil) }
         let reply = try? await overlay.send(.inputGate)
         return (reply?.paused == true, reply?.text)
     }

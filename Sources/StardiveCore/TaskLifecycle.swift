@@ -61,6 +61,9 @@ public struct TaskLifecycle: Sendable, Equatable {
         return route
     }
 
+    /// A result came back while a message of the user's still waits for its own: Claude may be done, so it isn't acting now.
+    public var resultPending: Bool { unconfirmedResult != nil }
+
     /// A result came back; the task waits for the user only once every message has its answer.
     public mutating func taskFinished(at now: Date) {
         pending = max(pending - 1, 0)

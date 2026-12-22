@@ -38,8 +38,11 @@ struct SettingsForm: View {
                     Text("Sonnet").tag(StardiveSettings.Model.sonnet)
                     Text("Opus").tag(StardiveSettings.Model.opus)
                     Text("Haiku").tag(StardiveSettings.Model.haiku)
+                    Text("Opus Fast").tag(StardiveSettings.Model.opusFast)
                 }
-                note("Applies to the next task.")
+                note(settings.model == .opusFast
+                     ? "Applies to the next task. Opus Fast needs Extra Usage turned on in your Claude account."
+                     : "Applies to the next task.")
             }
             Section("Voice") {
                 Picker("Listen with", selection: $settings.voiceEngine) {

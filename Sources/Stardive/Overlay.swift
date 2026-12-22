@@ -1,12 +1,13 @@
 import AppKit
 import StardiveCore
 
-/// Claude's drawings and placed replies, received from `stardive mcp` over the overlay socket.
+/// Claude's drawings, placed replies and pointer, received from `stardive mcp` over the overlay socket.
 @MainActor
 final class DrawingOverlay {
     private var board = DrawingBoard()
     private var server: OverlayServer?
     private let show: ([Drawing]) -> Void
+    private let cursor = AgentCursorWindow()
     var onSay: (Bubble) -> Void = { _ in }
     var inputPaused: () -> Bool = { false }
     var saidHost: (String) -> Bool = { _ in false }
@@ -56,6 +57,14 @@ final class DrawingOverlay {
             hooks.endCall = endCall
             hooks.trusted = trusted
             hooks.holdReason = holdReason
+            hooks.cursorMove = { [cursor] in
+                AgentPointer.anchor.moved(to: $0)
+                cursor.move(to: $0, action: $1)
+            }
+            hooks.cursorHide = { [cursor] in
+                AgentPointer.anchor.hidden(at: ProcessInfo.processInfo.systemUptime)
+                cursor.hide()
+            }
             return hooks
         }())
         if case .draw = request { show(board.drawings) }
@@ -63,11 +72,23 @@ final class DrawingOverlay {
         return reply
     }
 
+    /// Claude's pointer fades away: the task finished, stopped or its session closed.
+    func hideCursor() {
+        AgentPointer.anchor.hidden(at: ProcessInfo.processInfo.systemUptime)
+        cursor.hide()
+    }
+
     func clear() {
         guard !isEmpty else { return }
         _ = board.apply(.clear, OverlayHooks(say: { _ in }, inputPaused: { false }, saidHost: { _ in false }, isLive: { true }))
         show(board.drawings)
     }
+}
+
+/// Where Claude last acted, for the reply window: replies go on Claude's display when the user works on another.
+@MainActor
+enum AgentPointer {
+    static var anchor = AgentAnchor()
 }
 
 /// One click-through window per display. Visible to screen capture, so Claude and screen shares see the drawings.
@@ -188,8 +209,11 @@ final class ReplyWindow {
             return
         }
         let screens = NSScreen.screens.map(\.displayBounds)
-        let (box, bounds) = OverlayRenderer.layout(bubble, pointer: NSEvent.globalPointer, screens: screens)
-        var styled = bubble
+        let pointer = NSEvent.globalPointer
+        let placed = ReplyAnchor.place(bubble, pointer: pointer,
+                                       agent: AgentPointer.anchor.point(at: ProcessInfo.processInfo.systemUptime), screens: screens)
+        let (box, bounds) = OverlayRenderer.layout(placed, pointer: pointer, screens: screens)
+        var styled = placed
         if bubble.style.isPlain { styled.style = ThemeNow.theme.bubbleStyle(size: bubble.style.size, on: NSScreen.displayID(holding: box)) }
         view.set(styled, box: box, origin: bounds.origin)
         window.setFrame(NSScreen.cocoaRect(bounds), display: true)

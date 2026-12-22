@@ -124,7 +124,7 @@ struct SettleTests {
         let tools = StardiveTools(desktop: desktop, overlay: RecordingOverlay(), settle: .zero, seen: .testing, log: { _ in })
         await desktop.settles(.settled(after: 0.31, ignored: 2))
         let out = await tools.call("click", ["x": 10, "y": 10])
-        #expect(out.content.first?["text"]?.string?.hasPrefix("click left at (10, 10) = pt (11, 11), settled in 310 ms (ignored animation in 2 cells).") == true)
+        #expect(out.content.first?["text"]?.string?.hasPrefix("click left at (10, 10) = pt (11, 11) (restore), settled in 310 ms (ignored animation in 2 cells).") == true)
         await desktop.settles(.stillChanging(ignored: 0))
         let busy = await tools.call("key", ["combo": "return"])
         #expect(busy.content.first?["text"]?.string?.hasPrefix("key return, still changing after 1.5 s.") == true)

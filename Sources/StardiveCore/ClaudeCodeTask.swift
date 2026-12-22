@@ -10,8 +10,10 @@ public enum ClaudeCodeTask {
     /// What Stardive's Claude gets back: about 2k tokens; the whole text goes to the chat history.
     public static let resultLimit = 8000
 
-    public static func arguments(model: String) -> [String] {
+    /// `fastMode` adds only `--settings {"fastMode":true}`, which claude layers over the user's own settings.
+    public static func arguments(model: String, fastMode: Bool = false) -> [String] {
         ["-p", "--model", model, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+            + (fastMode ? ["--settings", #"{"fastMode":true}"#] : [])
     }
 
     /// The user's environment minus anything that would bill an API key instead of the user's subscription.
@@ -62,13 +64,13 @@ public enum ClaudeCodeTask {
     }
 
     /// Starts the agent on `task`. Its events arrive on `onEvent`; `stop()` kills its whole process tree.
-    public static func start(task: String, model: String, directory: URL,
+    public static func start(task: String, model: String, fastMode: Bool = false, directory: URL,
                              onEvent: @escaping @Sendable (AgentEvent) -> Void,
                              onExit: @escaping @Sendable (AgentSession.State) -> Void) throws -> AgentSession {
         guard let claude = ClaudeCommand.locateClaude() else { throw SessionFactory.Failure.claudeNotFound }
         guard FileManager.default.fileExists(atPath: directory.path) else { throw DesktopError("no folder \(directory.path)") }
         let session = AgentSession(command: AgentSession.Command(
-            executable: claude, arguments: arguments(model: model),
+            executable: claude, arguments: arguments(model: model, fastMode: fastMode),
             environment: environment(from: ProcessInfo.processInfo.environment), workingDirectory: directory.path
         ), onEvent: onEvent, onExit: onExit)
         try session.start()

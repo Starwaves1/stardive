@@ -4,6 +4,19 @@ import Foundation
 public struct StardiveSettings: Sendable, Equatable {
     public enum Model: String, Sendable, CaseIterable {
         case sonnet, opus, haiku
+        /// Opus with fast output. It bills to Extra Usage, so it needs that turned on in the user's Claude account.
+        case opusFast = "opus-fast"
+
+        /// What `claude --model` takes. The CLI has no fast-mode model; fast mode is the `fastMode` setting.
+        public var cliModel: String {
+            switch self {
+            case .sonnet: "sonnet"
+            case .opus, .opusFast: "opus"
+            case .haiku: "haiku"
+            }
+        }
+
+        public var isFastMode: Bool { self == .opusFast }
     }
 
     public static let version = 1

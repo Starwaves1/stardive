@@ -21,8 +21,8 @@ These pages say what a subscription allows, and they have changed several times 
 - https://code.claude.com/docs/en/legal-and-compliance
 - https://support.claude.com/en/articles/11145838-use-claude-code-with-your-pro-or-max-plan
 
-**Stardive drives your real mouse and keyboard.** Claude can click the wrong thing, type into the wrong field, or
-misread the screen. Watch it while it works, and keep your hand near Esc.
+**Stardive operates your real apps, and sometimes borrows your mouse and keyboard.** Claude can click the wrong thing,
+type into the wrong field, or misread the screen. Watch it while it works, and keep your hand near Esc.
 
 ## Requirements
 
@@ -66,7 +66,7 @@ records your speech or the text Claude types.
 | --- | --- |
 | Microphone | Hearing you while you hold the talk key, or during a call. |
 | Speech Recognition | Turning speech into text on the Mac (`requiresOnDeviceRecognition`). |
-| Accessibility | Posting clicks and keystrokes, and watching for the talk key, the call key and Esc. |
+| Accessibility | Clicks, keystrokes, buttons and menu items, and watching for the talk key, the call key and Esc. |
 | Screen Recording | Screenshots that Claude sees, and detecting when the screen has settled. |
 
 The MCP server runs as a child of Stardive.app, so the app's grants cover it.
@@ -78,15 +78,39 @@ The MCP server runs as a child of Stardive.app, so the app's grants cover it.
 | Hold right Option | Stardive listens. Let go to send what you said. |
 | Double-tap right Command | Starts or ends a hands-free call. Each tap must be the key alone. |
 | Esc, Esc (within 0.6 s), or "stop" said on its own ("stop", "oh stop", "stop it") | Stops the task. On a call, the call stays on. |
-| Your own click, or a drag over 150 pt, during a task | Stops the task, even in password fields where macOS secure input hides keys. The panel and menu also have **Stop**. |
+| **Stop** in the panel or the menu | Stops the task. |
 | Speak while a task runs, or up to 3 minutes after it ends | Your words go to the same Claude session as a follow-up. |
 
 Settings can move the talk key (right ⌥, ⌘ or ⌃, or F13 to F20) and the call key (right ⌘, ⌃ or ⇧, or off).
 
+Your own mouse and keys never stop or pause a task. Only Esc Esc, a spoken stop, or **Stop** ends it. Holding the talk
+key makes Claude's input wait while you speak. In password fields, macOS secure input hides Esc from Stardive: hold
+the talk key and say "stop", or click **Stop**.
+
+**Shortcuts with the talk key.** A modifier talk key still works in shortcuts. Stardive starts listening only after the
+key has been down alone for 150 ms, so a quick tap does nothing. If you press another key or click while you hold it,
+the hold is dropped and the shortcut goes to your app. With Wispr Flow, your app keeps keyboard focus until you let go.
+
+### Work alongside Claude
+
+Claude has its own pointer, labelled "Stardive", which glides to each point it acts on. Yours stays where it is for
+most actions, so you can keep working in another window or on another monitor. For each action, Stardive tries the
+least intrusive way first:
+
+1. It presses a button, checkbox or menu item through Accessibility.
+2. It sends the click, scroll or typing to Claude's window alone, without bringing that window forward. A ⌘ shortcut
+	runs the matching item in that app's menu bar.
+3. For apps that ignore those, it borrows your pointer or keyboard focus for a moment, then gives it back. It waits
+	briefly for a gap in your typing, and never cuts off a drag of yours. Claude's right-clicks and drags always work
+	this way.
+
+A background click that shows no change on screen is not repeated, because it may have landed. Claude is told to check.
+`open_app` and `open_url` open things without taking your keyboard focus.
+
 ### Replies and the panel
 
-Claude's replies show as a small bubble beside the pointer, sized to fit the whole reply. Each one goes after 10
-seconds, when you speak, or 1.5 seconds after Claude's next action. Claude can also place a
+Claude's replies show as a small bubble beside your pointer, sized to fit the whole reply. When Claude is working on
+another display, they show there, beside its last action. Each one goes after 10 seconds, when you speak, or 1.5 seconds after Claude's next action. Claude can also place a
 bubble next to something on screen, and circle, arrow or label things on a click-through drawing layer.
 
 The panel shows this run's chat: your words, Claude's full replies, and its steps (typed text is counted, not
@@ -95,7 +119,8 @@ shown). It lives in memory only, last 400 entries. The menu shows the newest rep
 ### Calls
 
 A call keeps the microphone on so you can talk without holding a key. It uses Apple's on-device recognizer and ends
-an utterance after 0.9 seconds without new words. The call is one Claude session, told to stay quiet for talk not
+an utterance after 0.9 seconds without new words. The call shows "Connecting…" until the microphone is open, which can
+take a few seconds with a Bluetooth headset. The call is one Claude session, told to stay quiet for talk not
 meant for it. Say "end call" or "hang up", or tell Claude you're done.
 
 - **Wake word**, off by default. When on, Stardive acts only on what starts with "Stardive" ("hey Stardive",
@@ -110,18 +135,25 @@ Voice engine: `auto`, `wispr` or `apple`. With `auto`, holding the talk key uses
 else Apple's on-device recognizer. Calls always use Apple's. Stardive opens Wispr Flow only through its two public
 `wispr-flow://` links and reads nothing of Wispr's. Stardive plays and saves no audio.
 
+The microphone opens in the background, so a slow headset doesn't freeze the app. If macOS drops the talk key's
+key-up, the next press of the talk key or another modifier ends the stuck hold, and no hold lasts more than 3 minutes.
+
 Settings (in the menu) are saved to `~/.local/share/stardive/settings.json` (mode 0600). Besides the keys and call
-options above: the model (Sonnet by default, Opus or Haiku), scripts, memory, bubble size and time,
+options above: the model, scripts, memory, bubble size and time,
 showing the panel on each task, launch at login, Always grants, and usage. Light and dark follow the system; the
 accent colour comes from each display's wallpaper, or the system accent when "Match wallpaper" is off.
+
+There are four model options: Sonnet (the default), Opus, Opus Fast and Haiku. A change applies to the next task. Opus
+Fast is Opus with Claude Code's fast mode, billed to Extra Usage, so turn on Extra Usage in your Claude account first.
+Without it, the task runs at standard speed and Stardive tells you.
 
 ## What Claude can do
 
 | Tools | What they do |
 | --- | --- |
-| `screenshot`, `displays`, `windows` | See a display (by default the one with the front window), list displays, list windows. |
+| `screenshot`, `displays`, `windows` | See a display (by default the one with Claude's window, else the front window), list displays, list windows. |
 | `click`, `type`, `key`, `scroll`, `drag` | Mouse and keyboard, in screenshot pixels on the last display seen. |
-| `open_app`, `open_url`, `wait` | Open an app or an http(s) link; wait up to 10 seconds for slow loads. |
+| `open_app`, `open_url`, `wait` | Open an app or an http(s) link in the background; wait up to 10 seconds for slow loads. |
 | `move_window`, `set_fullscreen` | Move a window to another display, or toggle full screen. |
 | `draw_shape`, `draw_text`, `say`, `clear_drawings` | Draw and label over the screen, and place reply bubbles. Drawings never block clicks. |
 | `memory_*` | List, read, write, append, move, delete and search memory files. |
@@ -129,9 +161,9 @@ accent colour comes from each display's wallpaper, or the system accent when "Ma
 | `end_call` | Hang up, on calls only, when you say you're done. |
 
 **Screens.** Each action waits for the screen to settle (100 ms with no change, at least 120 ms, at most 1.5 s;
-blinking carets and other running animations are ignored) and returns a fresh JPEG of that display, at most 1024
-pixels wide, or "Screen unchanged" when Claude has already seen it. Each message you send carries a current
-screenshot too.
+blinking carets, other running animations and changes outside Claude's window are ignored) and returns a fresh JPEG
+of that display, at most 1024 pixels wide, or "Screen unchanged" when Claude has already seen it. Each message you
+send carries a current screenshot too.
 
 **Memory.** Small markdown files in `~/.local/share/stardive/memory/`, one category per folder (about-me, people,
 apps, preferences, procedures, places). An index goes into each session's prompt. Limits: 8 KB a file, 2 MB in all.
@@ -162,7 +194,9 @@ during the task (set by `ClaudeCodeTask.defaultDirectory`).
 ## How it works
 
 Each task runs one `claude -p --model sonnet` process (or the model chosen in Settings) with stream-json input and
-output. The command line is in `Sources/StardiveCore/ClaudeCommand.swift`:
+output. Stardive passes the bare aliases `sonnet`, `opus` and `haiku`, so the CLI picks the current version of each.
+Opus Fast is `opus` plus `"fastMode": true` in `--settings`. The command line is in
+`Sources/StardiveCore/ClaudeCommand.swift`:
 
 - `--tools ""` (or `Bash` with scripts on), `--allowedTools mcp__stardive` and `--strict-mcp-config` leave only
   Stardive's server. Granting a claude.ai connector drops strict mode and denies the other connectors' tools.
@@ -195,7 +229,8 @@ prices (not what a subscription bills), steps and duration, never content. Shown
 - Stop is a hard kill. Claude runs in its own process group, and Stop kills its whole process tree: `claude`, the
   MCP server, scripts and any Claude Code subtask. Stardive then releases any mouse button or modifier it held down.
 - Stardive tags every event it posts. Its own Esc and Option presses never trigger Stop or push-to-talk.
-- While you hold the talk key or Wispr Flow is dictating, input tools wait, and fail after 10 seconds.
+- While you hold the talk key or Wispr Flow is dictating, input tools wait, and fail after 10 seconds. Typing goes out in
+  short chunks, so it pauses partway when you start to speak, and Claude is told how much was typed.
 - `open_url` refuses a link whose query or fragment is longer than 64 characters or holds 6 or more digits in a
   row, unless you named its host during the task. Such a link could carry a code from the screen to another site.
 - Connector, Claude Code and hang-up requests count only from the MCP server `claude` started, not from a script.
@@ -205,8 +240,8 @@ prices (not what a subscription bills), steps and duration, never content. Shown
 
 ## Limitations
 
-Most parts are covered by unit tests and fake-screen runs; real-desktop testing is limited. Each task uses your
-subscription's usage, and screenshots cost input tokens.
+Most parts are covered by unit tests and fake-screen runs; real-desktop testing is limited, above all for background
+input across monitors, which is new. Each task uses your subscription's usage, and screenshots cost input tokens.
 
 ## Development
 

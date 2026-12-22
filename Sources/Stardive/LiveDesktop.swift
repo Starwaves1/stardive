@@ -3,8 +3,9 @@ import CoreGraphics
 import StardiveCore
 import ScreenCaptureKit
 
-/// The real displays: ScreenCaptureKit for eyes, CGEvent for hands, Accessibility for windows. Every posted event
-/// carries `stardiveEventTag`. Screenshots leave out the reply windows of the Stardive app `stardivePID`; Claude's drawings stay in.
+/// The real displays: ScreenCaptureKit for eyes, CGEvent and Accessibility for hands, Accessibility for windows. Every
+/// posted event carries `stardiveEventTag`. Screenshots leave out the reply and cursor windows of the Stardive app
+/// `stardivePID`; Claude's drawings stay in. Clicks, scrolls and drags that borrow the user's pointer put it back.
 struct LiveDesktop: Desktop {
     let stardivePID: pid_t?
     let changes: ChangeWatcher
@@ -17,13 +18,25 @@ struct LiveDesktop: Desktop {
     /// Only changes inside the frontmost window count, when it is on this display; elsewhere a call or a video may
     /// never stop moving.
     func settle(display: UInt32) async -> Settler.Outcome {
+        await settle(display: display, focus: nil)
+    }
+
+    /// Only changes inside `focus` (Claude's window), else the frontmost window, count.
+    func settle(display: UInt32, focus: CGRect?) async -> Settler.Outcome {
         let frame = CGDisplayBounds(display)
-        var focus: Set<Int>?
-        if let r = Self.frontWindow()?.bounds.intersection(frame), !r.isNull, !r.isEmpty {
-            focus = DirtyCells.cells(in: [r.offsetBy(dx: -frame.minX, dy: -frame.minY)], source: frame.size)
-        }
-        let scale = Double(CGDisplayPixelsWide(display)) / max(frame.width, 1)
-        return await changes.settle(display: display, focus: focus, points: frame.size, scale: scale)
+        return await changes.settle(display: display, focus: Self.cells(of: focus ?? Self.frontWindow()?.bounds, on: display),
+                                    points: frame.size, scale: Self.scale(of: display))
+    }
+
+    /// The settle grid's cells under `window` on `display`, or nil (everything counts) when it isn't there.
+    private static func cells(of window: CGRect?, on display: UInt32) -> Set<Int>? {
+        let frame = CGDisplayBounds(display)
+        guard let r = window?.intersection(frame), !r.isNull, !r.isEmpty else { return nil }
+        return DirtyCells.cells(in: [r.offsetBy(dx: -frame.minX, dy: -frame.minY)], source: frame.size)
+    }
+
+    private static func scale(of display: UInt32) -> Double {
+        Double(CGDisplayPixelsWide(display)) / max(CGDisplayBounds(display).width, 1)
     }
 
     func displays() -> [DisplayInfo] {
@@ -131,19 +144,265 @@ struct LiveDesktop: Desktop {
         case .right: (.rightMouseDown, .rightMouseUp, .right)
         case .middle: (.otherMouseDown, .otherMouseUp, .center)
         }
-        try post(mouse: .mouseMoved, at: point, button: cgButton)
-        try await Task.sleep(for: .milliseconds(60))
-        for n in 1...count {
-            try post(mouse: down, at: point, button: cgButton, clickState: n)
-            try post(mouse: up, at: point, button: cgButton, clickState: n)
-            try await Task.sleep(for: .milliseconds(40))
+        try await borrowingPointer(keepingMenusOpen: true) {
+            try post(mouse: .mouseMoved, at: point, button: cgButton)
+            try await Task.sleep(for: Self.dwell)
+            for n in 1...count {
+                try post(mouse: down, at: point, button: cgButton, clickState: n)
+                try post(mouse: up, at: point, button: cgButton, clickState: n)
+                try await Task.sleep(for: .milliseconds(40))
+            }
         }
     }
 
+    /// How long the borrowed pointer rests on its target before the input, so hover-driven UI sees it arrive.
+    static let dwell: Duration = .milliseconds(20)
+
+    /// Lends `body` the user's pointer and keyboard focus. Waits while the user physically holds a button and gives up if the user still
+    /// does, so the user's own drag or selection is never cut, and waits (briefly) for a gap in the user's typing and clicking. Then puts
+    /// the pointer back where the user left it and moves it there once, so hover state at the target clears, and gives focus
+    /// back to the app the user was in if the input took it, unless (`keepingMenusOpen`, for a click) the click left a menu of
+    /// the app it went to open: reactivating the user's app would close it before Claude's next click. Events from
+    /// `privateSource` never stall the user's mouse.
+    private func borrowingPointer(keepingMenusOpen: Bool = false, _ body: () async throws -> Void) async throws {
+        let buttons: [CGMouseButton] = [.left, .right, .center]
+        try await PointerLoan.awaitRelease {
+            buttons.contains { CGEventSource.buttonState(.hidSystemState, button: $0) }
+        }
+        try await PointerLoan.awaitPause {
+            min(CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown),
+                CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .leftMouseDown),
+                CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .rightMouseDown))
+        }
+        let saved = CGEvent(source: nil)?.location
+        let savedApp = Self.focusedPID()
+        var failure: Error?
+        do {
+            try await body()
+            try await Task.sleep(for: .milliseconds(15))
+        } catch {
+            failure = error
+        }
+        // A keyboard-only loan never moved it; a needless warp would stall the user's mouse for a moment.
+        if let saved, CGEvent(source: nil)?.location != saved {
+            CGWarpMouseCursorPosition(saved)
+            CGAssociateMouseAndMouseCursorPosition(1)
+            try? post(mouse: .mouseMoved, at: saved, button: .left)
+        }
+        let front = Self.focusedPID()
+        if !(keepingMenusOpen && front != savedApp && FocusLoan.menuOpen(by: front, in: Self.listedWindows())) {
+            await giveFocusBack(to: savedApp)
+        }
+        if let failure { throw failure }
+    }
+
+    /// Reactivates the app the user was in when a borrowed input left another app frontmost, and makes sure it took: macOS
+    /// may refuse an activation asked for by this inactive process, so Accessibility forces it then.
+    private func giveFocusBack(to saved: pid_t?) async {
+        let app = saved.flatMap { NSRunningApplication(processIdentifier: $0) }
+        let stardive = Set([getpid(), stardivePID].compactMap { $0 })
+        guard FocusLoan.shouldRestore(saved: saved, front: Self.focusedPID(), stardive: stardive,
+                                      running: app.map { !$0.isTerminated } ?? false),
+              let app, let saved
+        else { return }
+        app.activate()
+        await FocusLoan.confirm(saved, focused: Self.focusedPID, force: { WindowAX.setFrontmost(pid: saved) })
+    }
+
+    /// Every on-screen window, any layer, as the menu check reads them.
+    private static func listedWindows() -> [FocusLoan.ListedWindow] {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        return list.compactMap { w in
+            guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, let layer = w[kCGWindowLayer as String] as? Int,
+                  let dict = w[kCGWindowBounds as String] as? NSDictionary, let bounds = CGRect(dictionaryRepresentation: dict)
+            else { return nil }
+            return FocusLoan.ListedWindow(pid: pid, layer: layer, alpha: w[kCGWindowAlpha as String] as? Double ?? 1, bounds: bounds)
+        }
+    }
+
+    /// The app with keyboard focus, asked of Accessibility (live in this window-server-only process, where NSWorkspace's
+    /// notifications never arrive), else NSWorkspace.
+    static func focusedPID() -> pid_t? {
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.5)
+        var value: CFTypeRef?
+        if AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &value) == .success,
+           let value, CFGetTypeID(value) == AXUIElementGetTypeID() {
+            var pid: pid_t = 0
+            if AXUIElementGetPid(value as! AXUIElement, &pid) == .success, pid > 0 { return pid }
+        }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier
+    }
+
+    func frontmostPID() async -> Int32? { Self.focusedPID() }
+
+    func press(at point: CGPoint) async -> Bool {
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.5)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &hit) == .success, var element = hit else {
+            return false
+        }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success, !isStardive(pid) else { return false }
+        AXUIElementSetMessagingTimeout(element, 0.5)
+        if let role = WindowAX.role(element), AXPress.labels.contains(role), let parent = WindowAX.parent(element) {
+            element = parent
+        }
+        guard AXPress.eligible(role: WindowAX.role(element), actions: WindowAX.actions(element), frame: WindowAX.frame(element), at: point),
+              AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
+        else { return false }
+        return true
+    }
+
+    func app(at point: CGPoint) async -> TargetApp? {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        for w in list {
+            guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, !isStardive(pid),
+                  let dict = w[kCGWindowBounds as String] as? NSDictionary, let bounds = CGRect(dictionaryRepresentation: dict),
+                  bounds.contains(point), (w[kCGWindowAlpha as String] as? Double ?? 1) > 0
+            else { continue }
+            // A menu, popover, panel or the Dock on top: only the real pointer reaches it reliably.
+            guard w[kCGWindowLayer as String] as? Int == 0, let number = w[kCGWindowNumber as String] as? UInt32 else { return nil }
+            return TargetApp(pid: pid, bundleID: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier, window: number, bounds: bounds)
+        }
+        return nil
+    }
+
+    /// Into the window under the point, frontmost or not. The events name that window (field 51) and carry the point
+    /// in its own coordinates, read live just before posting so a retiled window never gets a stale point: AppKit and
+    /// WebKit then handle them in place, without activating the app or moving the user's pointer. A text input clicked this way
+    /// also gets Accessibility focus, so web fields take the typing posted after it.
+    func backgroundClick(at point: CGPoint, count: Int, in app: TargetApp, display: UInt32, probe: Duration) async throws -> BackgroundOutcome {
+        guard WindowTarget.available, let live = await self.app(at: point), live.pid == app.pid else { return .skipped }
+        let frame = CGDisplayBounds(display)
+        let target = DirtyCells.cell(at: CGPoint(x: point.x - frame.minX, y: point.y - frame.minY), source: frame.size)
+        return try await changes.probe(display: display, focus: Self.cells(of: live.bounds, on: display), target: target,
+                                       points: frame.size, scale: Self.scale(of: display), within: probe) {
+            try postToWindow(mouseEvent(.mouseMoved, at: point, button: .left), live, at: point)
+            try await Task.sleep(for: .milliseconds(15))
+            for n in 1...max(count, 1) {
+                for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+                    try postToWindow(mouseEvent(type, at: point, button: .left, clickState: n), live, at: point)
+                }
+            }
+            Self.focusTextInput(at: point, pid: live.pid)
+        }
+    }
+
+    func backgroundScroll(at point: CGPoint, dx: Int, dy: Int, in app: TargetApp, display: UInt32, probe: Duration) async throws -> BackgroundOutcome {
+        guard WindowTarget.available, let live = await self.app(at: point), live.pid == app.pid else { return .skipped }
+        return try await changes.probe(display: display, focus: Self.cells(of: live.bounds, on: display), target: nil,
+                                       points: CGDisplayBounds(display).size, scale: Self.scale(of: display), within: probe) {
+            try postToWindow(scrollEvent(at: point, dx: dx, dy: dy), live, at: point)
+        }
+    }
+
+    /// Posts `event` to `window`'s app alone, addressed to that window at `point` (global).
+    private func postToWindow(_ event: CGEvent, _ window: TargetApp, at point: CGPoint) {
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window.window))
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window.window))
+        WindowTarget.apply(event, windowID: window.window,
+                           localPoint: CGPoint(x: point.x - window.bounds.minX, y: point.y - window.bounds.minY))
+        event.setIntegerValueField(.eventSourceUserData, value: stardiveEventTag)
+        event.postToPid(window.pid)
+    }
+
+    /// Gives the text input at `point` Accessibility focus; anything else is left alone.
+    private static func focusTextInput(at point: CGPoint, pid: pid_t) {
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.5)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &hit) == .success, let element = hit else { return }
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(element, &owner) == .success, owner == pid,
+              AXPress.isTextInput(role: WindowAX.role(element), subrole: WindowAX.subrole(element))
+        else { return }
+        AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    }
+
+    private func isStardive(_ pid: pid_t) -> Bool {
+        pid == getpid() || pid == stardivePID
+    }
+
     func type(_ text: String) async throws {
+        try await type(text, to: nil)
+    }
+
+    func key(_ combo: KeyCombo) async throws {
+        try key(combo, to: nil)
+    }
+
+    /// Straight into `pid`'s focused field: the keys never pass through the frontmost app, so the user's keyboard stays the user's.
+    func backgroundType(_ text: String, to pid: Int32) async throws -> Bool {
+        try await type(text, to: pid)
+        return true
+    }
+
+    func backgroundKey(_ combo: KeyCombo, to pid: Int32) async throws -> Bool {
+        try key(combo, to: pid)
+        return true
+    }
+
+    func pressMenuShortcut(_ combo: KeyCombo, in pid: Int32) async -> Bool {
+        guard let item = WindowAX.menuItem(pid: pid, where: {
+            MenuShortcut.matches(combo, cmdChar: $0.cmdChar, virtualKey: $0.virtualKey, modifiers: $0.modifiers)
+        }) else { return false }
+        return AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
+    }
+
+    /// `pid` takes focus (in `window`, raised and made its key window) for the input, then the app the user was in gets it
+    /// back; when the user was in another window of `pid` itself, that window is raised and made key again.
+    func lendFocus(to pid: Int32, window: UInt32?, for input: LentInput) async throws {
+        try await borrowingPointer {
+            let theirs = Self.focusedPID() == pid ? WindowAX.focusedWindow(pid: pid) : nil
+            defer {
+                if let theirs, let window, WindowAX.id(of: theirs) != window { WindowAX.raise(theirs, pid: pid) }
+            }
+            if Self.focusedPID() != pid {
+                if NSRunningApplication(processIdentifier: pid)?.activate() != true { WindowAX.setFrontmost(pid: pid) }
+                try await Self.wait { Self.focusedPID() == pid }
+                guard Self.focusedPID() == pid else { throw DesktopError("couldn't give that app focus for the input") }
+            }
+            if let window, Self.keyWindow(of: pid) != window {
+                guard let element = WindowAX.window(pid: pid, id: window) else {
+                    throw DesktopError("couldn't find Claude's window to give it focus; click into it first")
+                }
+                WindowAX.raise(element, pid: pid)
+                try await Self.wait { Self.keyWindow(of: pid) == window }
+                guard Self.keyWindow(of: pid) == window else { throw DesktopError("couldn't bring Claude's window forward for the input") }
+            }
+            switch input {
+            case .type(let text): try await type(text, to: nil)
+            case .key(let combo): try key(combo, to: nil)
+            }
+            try await Task.sleep(for: Self.dwell)
+        }
+    }
+
+    /// Polls `done` for up to half a second.
+    private static func wait(_ done: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .milliseconds(500)
+        while !done(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    func focusedWindow(of pid: Int32) async -> UInt32? { Self.keyWindow(of: pid) }
+
+    /// `pid`'s focused window by number, through Accessibility; else its frontmost on-screen normal window.
+    static func keyWindow(of pid: pid_t) -> UInt32? {
+        if let element = WindowAX.focusedWindow(pid: pid), let id = WindowAX.id(of: element) { return id }
+        return windowList().first { $0[kCGWindowOwnerPID as String] as? pid_t == pid }?[kCGWindowNumber as String] as? UInt32
+    }
+
+    func focusedValue(of pid: Int32) async -> String? { WindowAX.focusedValue(pid: pid) }
+
+    /// Typing, to `pid` alone or (nil) as the frontmost app would get it.
+    private func type(_ text: String, to pid: pid_t?) async throws {
         for char in text {
             if char == "\n" || char == "\r" {
-                try await key(KeyCombo(keyCode: 36))
+                try key(KeyCombo(keyCode: 36), to: pid)
                 continue
             }
             let units = Array(String(char).utf16)
@@ -153,53 +412,143 @@ struct LiveDesktop: Desktop {
                 }
                 event.flags = []
                 event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-                tagAndPost(event)
+                tagAndPost(event, to: pid)
             }
             try await Task.sleep(for: .milliseconds(8))
         }
     }
 
-    func key(_ combo: KeyCombo) async throws {
+    private func key(_ combo: KeyCombo, to pid: pid_t?) throws {
         for isDown in [true, false] {
             guard let event = CGEvent(keyboardEventSource: privateSource(), virtualKey: combo.keyCode, keyDown: isDown) else {
                 throw DesktopError("cannot create key event")
             }
             event.flags = combo.flags
-            tagAndPost(event)
+            tagAndPost(event, to: pid)
         }
     }
 
     func scroll(at point: CGPoint, dx: Int, dy: Int) async throws {
-        try post(mouse: .mouseMoved, at: point, button: .left)
-        try await Task.sleep(for: .milliseconds(40))
+        try await borrowingPointer {
+            try post(mouse: .mouseMoved, at: point, button: .left)
+            try await Task.sleep(for: Self.dwell)
+            tagAndPost(try scrollEvent(at: point, dx: dx, dy: dy))
+        }
+    }
+
+    private func scrollEvent(at point: CGPoint, dx: Int, dy: Int) throws -> CGEvent {
         guard let event = CGEvent(scrollWheelEvent2Source: privateSource(), units: .line, wheelCount: 2,
                                   wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0)
         else { throw DesktopError("cannot create scroll event") }
         event.location = point
-        tagAndPost(event)
+        return event
     }
 
     func drag(from start: CGPoint, to end: CGPoint) async throws {
-        try post(mouse: .mouseMoved, at: start, button: .left)
-        try await Task.sleep(for: .milliseconds(60))
-        try post(mouse: .leftMouseDown, at: start, button: .left)
-        defer { try? post(mouse: .leftMouseUp, at: end, button: .left) }
-        for step in 1...12 {
-            let t = Double(step) / 12
-            let p = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
-            try post(mouse: .leftMouseDragged, at: p, button: .left)
-            try await Task.sleep(for: .milliseconds(16))
+        try await borrowingPointer {
+            try post(mouse: .mouseMoved, at: start, button: .left)
+            try await Task.sleep(for: Self.dwell)
+            try post(mouse: .leftMouseDown, at: start, button: .left)
+            defer { try? post(mouse: .leftMouseUp, at: end, button: .left) }
+            for step in 1...12 {
+                let t = Double(step) / 12
+                let p = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+                try post(mouse: .leftMouseDragged, at: p, button: .left)
+                try await Task.sleep(for: .milliseconds(16))
+            }
         }
     }
 
+    /// `open -g`: launches or reopens the app without bringing it forward, so the user's keyboard focus stays where it is.
+    /// (This process has no AppKit run loop for NSWorkspace's completion handlers; `open` needs none.)
     func openApp(_ name: String) async throws {
+        guard try Self.open(["-g", "-a", name]) else { throw DesktopError("no app named \(name)") }
+        try await Task.sleep(for: .milliseconds(800))
+    }
+
+    private static func open(_ arguments: [String]) throws -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-a", name]
+        process.arguments = arguments
         try process.run()
         process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw DesktopError("no app named \(name)") }
-        try await Task.sleep(for: .milliseconds(800))
+        return process.terminationStatus == 0
+    }
+
+    /// Matches the window's owner name, or its app's name, bundle name, file name or executable ("Visual Studio Code"
+    /// runs as "Code"), whatever the case. Each pid's app is looked up fresh: this process's NSWorkspace list of running
+    /// apps never updates.
+    func window(ofApp app: String, title: String?) async -> TargetApp? {
+        let wanted = app.lowercased()
+        return await firstWindow(title: title) { w, names in
+            (w[kCGWindowOwnerName as String] as? String)?.lowercased() == wanted || names.contains(wanted)
+        }
+    }
+
+    /// The URL's handler app, by bundle id.
+    func window(forURL url: URL) async -> TargetApp? {
+        guard let handler = NSWorkspace.shared.urlForApplication(toOpen: url),
+              let id = Bundle(url: handler)?.bundleIdentifier?.lowercased()
+        else { return nil }
+        return await firstWindow(title: nil) { _, names in names.contains(id) }
+    }
+
+    /// The frontmost on-screen window `matches` (given the window and its app's lowercased names and bundle id), titled
+    /// `title` when given; a cold launch gets 2.5 s to show its first window.
+    private func firstWindow(title: String?, _ matches: ([String: Any], Set<String>) -> Bool) async -> TargetApp? {
+        let deadline = ContinuousClock.now + .milliseconds(2500)
+        while true {
+            var names: [pid_t: Set<String>] = [:]
+            let mine = Self.windowList().filter { w in
+                guard let pid = w[kCGWindowOwnerPID as String] as? pid_t else { return false }
+                if names[pid] == nil { names[pid] = Self.names(of: pid) }
+                return matches(w, names[pid] ?? [])
+            }
+            let match = title.flatMap { t in mine.first { $0[kCGWindowName as String] as? String == t } } ?? mine.first
+            if let match, let window = target(match) { return window }
+            guard ContinuousClock.now < deadline else { return nil }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    /// What `pid`'s app goes by, lowercased: its name, bundle name and display name, .app file name, executable, and
+    /// bundle id.
+    private static func names(of pid: pid_t) -> Set<String> {
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return [] }
+        let info = app.bundleURL.flatMap { Bundle(url: $0)?.infoDictionary } ?? [:]
+        let names: [String?] = [
+            app.localizedName, app.bundleIdentifier,
+            info["CFBundleName"] as? String, info["CFBundleDisplayName"] as? String,
+            app.bundleURL?.deletingPathExtension().lastPathComponent, app.executableURL?.lastPathComponent,
+        ]
+        return Set(names.compactMap { $0?.lowercased() })
+    }
+
+    /// The same window by number; once it's gone from screen (closed, minimized, another Space) its app's frontmost
+    /// window; while the app runs with none on screen, the window as last seen, so keys keep going to that app.
+    func refresh(_ window: TargetApp) async -> TargetApp? {
+        let list = Self.windowList()
+        if let same = list.first(where: { $0[kCGWindowNumber as String] as? UInt32 == window.window }).flatMap(target) {
+            return same
+        }
+        if let other = list.first(where: { $0[kCGWindowOwnerPID as String] as? pid_t == window.pid }).flatMap(target) {
+            return other
+        }
+        return kill(window.pid, 0) == 0 ? window : nil
+    }
+
+    /// On-screen normal (layer 0) windows, front to back.
+    private static func windowList() -> [[String: Any]] {
+        (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? [])
+            .filter { $0[kCGWindowLayer as String] as? Int == 0 }
+    }
+
+    private func target(_ w: [String: Any]) -> TargetApp? {
+        guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, !isStardive(pid), let number = w[kCGWindowNumber as String] as? UInt32,
+              let dict = w[kCGWindowBounds as String] as? NSDictionary, let bounds = CGRect(dictionaryRepresentation: dict),
+              bounds.width > 1, bounds.height > 1
+        else { return nil }
+        return TargetApp(pid: pid, bundleID: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier, window: number, bounds: bounds)
     }
 
     /// The frontmost normal window: its owner and global top-left bounds.
@@ -215,23 +564,48 @@ struct LiveDesktop: Desktop {
         return nil
     }
 
+    /// `open -g`: the URL opens in its app without bringing it forward.
     func openURL(_ url: URL) async throws {
-        guard NSWorkspace.shared.open(url) else { throw DesktopError("could not open url") }
+        guard try Self.open(["-g", url.absoluteString]) else { throw DesktopError("could not open url") }
         try await Task.sleep(for: .milliseconds(800))
     }
 
     private func post(mouse type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int = 1) throws {
+        tagAndPost(try mouseEvent(type, at: point, button: button, clickState: clickState))
+    }
+
+    private func mouseEvent(_ type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int = 1) throws -> CGEvent {
         guard let event = CGEvent(mouseEventSource: privateSource(), mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
             throw DesktopError("cannot create mouse event")
         }
         event.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
         event.flags = []
-        tagAndPost(event)
+        return event
     }
 
-    private func tagAndPost(_ event: CGEvent) {
+    /// Tags `event` and posts it to `pid` alone, or (nil) at the HID level as if the user pressed it.
+    private func tagAndPost(_ event: CGEvent, to pid: pid_t? = nil) {
         event.setIntegerValueField(.eventSourceUserData, value: stardiveEventTag)
-        event.post(tap: .cghidEventTap)
+        if let pid { event.postToPid(pid) } else { event.post(tap: .cghidEventTap) }
+    }
+}
+
+/// Addressing a posted mouse event to one window, so an app that isn't frontmost handles it in place: the window number
+/// in field 51 and the point in that window's own top-left coordinates. Without both AppKit sees window 0 and drops it.
+enum WindowTarget {
+    private typealias SetWindowLocation = @convention(c) (CGEvent, CGPoint) -> Void
+    /// Private CoreGraphics call; looked up at run time so a macOS without it falls back to borrowing the pointer.
+    private static let setWindowLocation: SetWindowLocation? = {
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation") else { return nil }
+        return unsafeBitCast(symbol, to: SetWindowLocation.self)
+    }()
+    private static let windowField = CGEventField(rawValue: 51)!
+
+    static var available: Bool { setWindowLocation != nil }
+
+    static func apply(_ event: CGEvent, windowID: CGWindowID, localPoint: CGPoint) {
+        event.setIntegerValueField(windowField, value: Int64(windowID))
+        setWindowLocation?(event, localPoint)
     }
 }
 
@@ -267,8 +641,11 @@ enum InputReset {
 }
 
 /// A source whose modifier state is its own, so keys the user is physically holding (right ⌥ while talking) never merge in.
+/// Its events never suppress the user's own mouse afterwards (the default is a 250 ms stall after each synthetic move).
 func privateSource() -> CGEventSource? {
-    CGEventSource(stateID: .privateState)
+    let source = CGEventSource(stateID: .privateState)
+    source?.localEventsSuppressionInterval = 0
+    return source
 }
 
 /// Reading and changing windows through Accessibility.
@@ -282,6 +659,99 @@ enum WindowAX {
     }
 
     static func title(_ element: AXUIElement) -> String { value(element, kAXTitleAttribute) as? String ?? "" }
+
+    static func role(_ element: AXUIElement) -> String? { value(element, kAXRoleAttribute) as? String }
+
+    static func subrole(_ element: AXUIElement) -> String? { value(element, kAXSubroleAttribute) as? String }
+
+    private typealias GetWindow = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+    /// Private Accessibility call giving a window element's window number; looked up at run time.
+    private static let getWindow: GetWindow? = {
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow") else { return nil }
+        return unsafeBitCast(symbol, to: GetWindow.self)
+    }()
+
+    /// A window element's window number, as the window list reports it.
+    static func id(of window: AXUIElement) -> UInt32? {
+        var id: CGWindowID = 0
+        guard let getWindow, getWindow(window, &id) == .success, id != 0 else { return nil }
+        return id
+    }
+
+    /// `pid`'s window numbered `id`.
+    static func window(pid: pid_t, id: UInt32) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        return (value(app, kAXWindowsAttribute) as? [AXUIElement] ?? []).first { self.id(of: $0) == id }
+    }
+
+    static func focusedWindow(pid: pid_t) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        guard let window = value(app, kAXFocusedWindowAttribute), CFGetTypeID(window) == AXUIElementGetTypeID() else { return nil }
+        return (window as! AXUIElement)
+    }
+
+    /// The text of `pid`'s focused element, when it has one Accessibility reads as text.
+    static func focusedValue(pid: pid_t) -> String? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        guard let element = value(app, kAXFocusedUIElementAttribute), CFGetTypeID(element) == AXUIElementGetTypeID() else { return nil }
+        return value(element as! AXUIElement, kAXValueAttribute) as? String
+    }
+
+    /// Makes `window` its app's front, main and focused window.
+    static func raise(_ window: AXUIElement, pid: pid_t) {
+        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute as CFString, window)
+    }
+
+    /// Brings `pid` forward through Accessibility, for when NSRunningApplication.activate is refused.
+    static func setFrontmost(pid: pid_t) {
+        AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+    }
+
+    /// A menu item's key equivalent as Accessibility reports it.
+    struct Shortcut {
+        let cmdChar: String?
+        let virtualKey: Int?
+        let modifiers: Int
+    }
+
+    /// The first enabled menu item, anywhere in `pid`'s menu bar (submenus included), whose shortcut matches.
+    static func menuItem(pid: pid_t, where matches: (Shortcut) -> Bool) -> AXUIElement? {
+        // On the system-wide element this sets every element's timeout: a hung app costs half a second, not six.
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.5)
+        guard let bar = value(AXUIElementCreateApplication(pid), kAXMenuBarAttribute) else { return nil }
+        // Breadth-first, bounded: a History or Bookmarks menu can hold thousands of items.
+        var queue: [(AXUIElement, Int)] = children(bar as! AXUIElement).map { ($0, 0) }
+        var visited = 0
+        while !queue.isEmpty, visited < 3000 {
+            let (element, depth) = queue.removeFirst()
+            visited += 1
+            if role(element) == kAXMenuItemRole as String,
+               value(element, kAXEnabledAttribute) as? Bool != false,
+               value(element, kAXMenuItemCmdCharAttribute) != nil || value(element, kAXMenuItemCmdVirtualKeyAttribute) != nil {
+                let shortcut = Shortcut(cmdChar: value(element, kAXMenuItemCmdCharAttribute) as? String,
+                                        virtualKey: value(element, kAXMenuItemCmdVirtualKeyAttribute) as? Int,
+                                        modifiers: value(element, kAXMenuItemCmdModifiersAttribute) as? Int ?? 0)
+                if matches(shortcut) { return element }
+            }
+            if depth < 4 { queue += children(element).map { ($0, depth + 1) } }
+        }
+        return nil
+    }
+
+    static func parent(_ element: AXUIElement) -> AXUIElement? {
+        value(element, kAXParentAttribute).map { $0 as! AXUIElement }
+    }
+
+    static func actions(_ element: AXUIElement) -> [String] {
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(element, &names) == .success else { return [] }
+        return names as? [String] ?? []
+    }
 
     static func isFullscreen(_ window: AXUIElement) -> Bool { value(window, "AXFullScreen") as? Bool ?? false }
 
@@ -346,6 +816,8 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
     private var scale = 2.0
     private var history = AnimationHistory()
     private var settler: Settler?
+    /// A background input being checked for an effect; its frames stay out of the animation history.
+    private var probing: BackgroundProbe?
     private var started = Date()
     /// The last dirty rects seen as delivered (for settle-bench to report their units); geometry only.
     private var sampleRects: [CGRect] = []
@@ -384,6 +856,42 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
             }
             try? await Task.sleep(for: .milliseconds(15))
         }
+    }
+
+    /// Runs `action` and says whether it visibly landed in `focus` (near `target`, for a click) within `window`. With no
+    /// change signal (the stream won't start, or delivers no first frame) the action isn't run: `.skipped`. Frames seen
+    /// so far are dropped afterwards, so a late effect of the input is never taken for animation by the settle after it.
+    func probe(display id: UInt32, focus: Set<Int>?, target: Int?, points: CGSize, scale: Double, within window: Duration,
+               _ action: () async throws -> Void) async throws -> BackgroundOutcome {
+        do {
+            try await watchRetrying(id)
+        } catch {
+            lock.withLock { lastError = "\(error)" }
+            return .skipped
+        }
+        // A fresh stream's first frame is its baseline, not a change: act only once it has come.
+        let primedBy = ContinuousClock.now + .milliseconds(300)
+        while !lock.withLock({ primed }) {
+            guard ContinuousClock.now < primedBy else { return .skipped }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let start = Date()
+        lock.withLock {
+            self.points = points
+            self.scale = scale
+            probing = BackgroundProbe(before: history.recent(at: start), focus: focus, target: target)
+            started = start
+        }
+        defer {
+            lock.withLock {
+                probing = nil
+                history.clear()
+            }
+            stopWhenIdle()
+        }
+        try await action()
+        try await Task.sleep(for: window)
+        return lock.withLock { probing?.landed == true } ? .changed : .unchanged
     }
 
     /// A stream can fail to start once (a display reconfiguring, capture being re-approved); try again before giving up.
@@ -466,8 +974,12 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
                 return
             }
             let cells = rects.map { DirtyCells.cells($0, display: points, scale: scale) }
-            guard settler != nil else { return history.record(cells, at: now) }
             let t = now.timeIntervalSince(started)
+            if probing != nil {
+                if let cells { probing?.frame(cells) } else { probing?.changed() }
+                return
+            }
+            guard settler != nil else { return history.record(cells, at: now) }
             if let cells { settler?.frame(cells, at: t) } else { settler?.changed(at: t) }
         }
     }

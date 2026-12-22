@@ -187,38 +187,6 @@ struct StopWithoutKeysTests {
         return c
     }
 
-    @Test func aClickDuringATaskStops() {
-        var c = working()
-        let stop1 = c.physicalMouse(.down(CGPoint(x: 10, y: 10)))
-        #expect(!stop1)
-        let stop2 = c.physicalMouse(.up(CGPoint(x: 12, y: 10)))
-        #expect(stop2)
-    }
-
-    @Test func aLongDragStopsBeforeRelease() {
-        var c = working()
-        _ = c.physicalMouse(.down(.zero))
-        let stop3 = c.physicalMouse(.dragged(CGPoint(x: 100, y: 100)))
-        #expect(!stop3)
-        let stop4 = c.physicalMouse(.dragged(CGPoint(x: 120, y: 100)))
-        #expect(stop4)
-    }
-
-    @Test func mouseOutsideATaskDoesNothing() {
-        var c = Conductor()
-        _ = c.physicalMouse(.down(.zero))
-        let stop5 = c.physicalMouse(.up(.zero))
-        #expect(!stop5)
-        _ = c.heard("open safari", at: t0)
-        _ = c.finished("Done.", pointer: .zero, at: t0 + 1)
-        _ = c.physicalMouse(.down(.zero))
-        let stop6 = c.physicalMouse(.up(.zero))
-        #expect(!stop6)
-        var fresh = working()
-        let stop7 = fresh.physicalMouse(.up(.zero))
-        #expect(!stop7)
-    }
-
     @Test func secureInputIsAnnouncedOnceDuringATask() {
         var c = working()
         c.secureInput(true, pointer: .zero, at: t0)
@@ -284,9 +252,6 @@ struct FoldRuleTests {
         #expect(c.lifecycle.phase == .awaitingReply(since: t0 + 2))
         c.activity(at: t0 + 9)
         #expect(c.lifecycle.phase == .working)
-        let stop = c.physicalMouse(.down(.zero))
-        let up = c.physicalMouse(.up(.zero))
-        #expect(!stop && up)
     }
 
     @Test func recentActivityKeepsTheSessionOpen() {

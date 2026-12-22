@@ -82,47 +82,68 @@ final class FakeFocus: FocusTracker {
     func restore(_ pid: Int32) { restored.append(pid) }
 }
 
-/// Like SpeechCapture: one recognizer, so starting a new hold resolves the previous hold's finish early, with what it
-/// had heard so far.
+/// Like SpeechCapture: one recognizer, stopped before `stop()` returns, its final text `finishDelay` later. A new hold
+/// resolves a stopped one still waiting with what it heard so far; a cancel resolves it to "".
 @MainActor
 final class FakeApple: Transcriber {
     var transcript = "open safari please"
     var failure: Error?
     var events: [String] = []
     var finishDelay: Duration = .zero
-    private var waiting: CheckedContinuation<String, Never>?
-    private var heardSoFar = ""
-    private var finishes = 0
+    /// The current hold's mic is open: started, and not stopped or cancelled since.
+    private(set) var listening = false
+    private var heard = ""
+    private var stopping: FakeStop?
 
     func start() throws {
+        end(resolving: heard)
         if let failure { throw failure }
-        resolve(heardSoFar)
+        heard = transcript
+        listening = true
         events.append("start")
     }
 
-    func finish() async -> String {
-        events.append("finish")
-        let text = transcript
-        heardSoFar = text
-        finishes += 1
-        let token = finishes
-        return await withCheckedContinuation { continuation in
-            waiting = continuation
-            Task { @MainActor in
-                try? await Task.sleep(for: finishDelay)
-                if self.finishes == token { self.resolve(text) }
-            }
+    func stop() -> Task<String, Never> {
+        events.append("stop")
+        let text = heard
+        guard listening else { return Task { text } }
+        listening = false
+        let stop = FakeStop()
+        stopping = stop
+        Task { @MainActor [finishDelay] in
+            try? await Task.sleep(for: finishDelay)
+            stop.resolve(text)
         }
+        return Task { await stop.text() }
     }
 
     func cancel() {
         events.append("cancel")
-        resolve("")
+        end(resolving: "")
     }
 
-    private func resolve(_ text: String) {
+    private func end(resolving text: String) {
+        listening = false
+        stopping?.resolve(text)
+        stopping = nil
+    }
+}
+
+@MainActor
+final class FakeStop {
+    private var result: String?
+    private var waiting: CheckedContinuation<String, Never>?
+
+    func resolve(_ text: String) {
+        guard result == nil else { return }
+        result = text
         waiting?.resume(returning: text)
         waiting = nil
+    }
+
+    func text() async -> String {
+        if let result { return result }
+        return await withCheckedContinuation { waiting = $0 }
     }
 }
 
@@ -137,24 +158,45 @@ struct PushToTalkTests {
 
     init() { wispr = FakeWispr(panel: panel) }
 
-    var talk: PushToTalk {
+    var talk: PushToTalk { talk(pasteDeadline: .milliseconds(300)) }
+
+    func talk(pasteDeadline: Duration) -> PushToTalk {
         var timing = PushToTalk.Timing()
-        timing.keyWait = .milliseconds(200)
-        timing.pasteDeadline = .milliseconds(300)
+        timing.keyWait = .seconds(1)
+        timing.focusRetry = .milliseconds(50)
+        timing.pasteDeadline = pasteDeadline
         timing.settle = .milliseconds(40)
+        timing.restartGrace = .milliseconds(150)
         timing.finishCeiling = .milliseconds(500)
         timing.poll = .milliseconds(5)
         let engine = engine
         return PushToTalk(wispr: wispr, panel: panel, focus: focus, apple: apple, engine: { engine }, timing: timing, log: lines.write)
     }
 
+    /// Waits for `condition`, polling, rather than betting on how long the event schedule takes under load.
+    func until(_ deadline: Duration = .milliseconds(500), _ condition: () -> Bool) async -> Bool {
+        let end = ContinuousClock.now + deadline
+        while !condition() {
+            guard ContinuousClock.now < end else { return false }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return true
+    }
+
+    /// While the user holds, focus stays in the user's app (right ⌥ + a key must reach it); key-up focuses the panel before Wispr is
+    /// stopped, so the paste lands there, then focus goes back to the app the user was in at key-up.
     @Test func wisprPasteIsTheInstructionAndFocusGoesBack() async throws {
+        focus.frontPID = 7
         let talk = talk
         #expect(try talk.begin() == .wispr)
-        #expect(talk.holdsFocus)
-        #expect(panel.events == ["show Wispr", "focus"])
-        #expect(apple.events == ["start"])
+        #expect(!talk.holdsFocus)
+        #expect(talk.gatesInput)
+        #expect(panel.events == ["show Wispr"])
+        #expect(wispr.calls == ["start"])
+        #expect(apple.events.isEmpty)
+        focus.frontPID = 42  // The user moved to another app mid-hold.
         let heard = await talk.end()
+        #expect(panel.events.prefix(3) == ["show Wispr", "conceal", "focus"])
         #expect(heard == .heard(PushToTalk.Heard("open safari", .wispr)))
         #expect(wispr.calls == ["start", "stop into panel"])
         #expect(focus.restored == [42])
@@ -175,11 +217,10 @@ struct PushToTalkTests {
     /// paste later than that isn't Stardive's any more (it lands wherever the user is).
     @Test func noPasteByTheDeadlineGivesFocusBack() async throws {
         wispr.pasteDelay = .milliseconds(500)
-        apple.finishDelay = .milliseconds(100)
         let talk = talk
         try talk.begin()
         let ending = Task { await talk.end() }
-        #expect(await ending.value == .heard(PushToTalk.Heard("open safari please", .apple)))
+        #expect(await ending.value == .nothing)
         #expect(!talk.holdsFocus)
         #expect(focus.restored == [42])
         #expect(panel.events.firstIndex(of: "conceal")! < panel.events.lastIndex(of: "hide")!)
@@ -189,11 +230,11 @@ struct PushToTalkTests {
         #expect(lines.lines.contains { $0.hasPrefix("no Wispr text within") })
     }
 
-    @Test func noPasteFallsBackToAppleThenGivesFocusBack() async throws {
+    @Test func noPasteHearsNothingThenGivesFocusBack() async throws {
         wispr.pasteDelay = nil
         let talk = talk
         try talk.begin()
-        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari please", .apple)))
+        #expect(await talk.end() == .nothing)
         #expect(!panel.visible)
         #expect(focus.restored == [42])
         #expect(!talk.holdsFocus)
@@ -258,21 +299,46 @@ struct PushToTalkTests {
         #expect(wispr.calls == ["start", "stop into panel"])
     }
 
-    @Test func panelNeverKeyIsLoggedAndFallsBack() async throws {
+    /// The panel never became key: Wispr is not stopped into the user's app. It keeps listening, and the user's next hold continues
+    /// it, so those words come with the next hold's.
+    @Test func panelNeverKeyLeavesWisprListeningForTheNextHold() async throws {
         panel.keyDelay = nil
         let talk = talk
         try talk.begin()
-        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari please", .apple)))
-        #expect(panel.events.filter { $0 == "focus" }.count == 2)
+        #expect(await talk.end() == .nothing)
+        #expect(panel.events.filter { $0 == "focus" }.count >= 3)
+        #expect(wispr.calls == ["start"])
         #expect(!panel.visible)
-        #expect(lines.lines.contains("capture panel still not focused; stopping Wispr anyway"))
+        #expect(!talk.holdsFocus)
+        #expect(focus.restored == [42])
+        #expect(lines.lines.contains { $0.hasPrefix("capture panel never became key") })
+        panel.keyDelay = .zero
+        wispr.pastes = ["open safari and search for cats"]
+        try talk.begin()
+        #expect(wispr.calls == ["start", "start"])
+        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari and search for cats", .wispr)))
+        #expect(wispr.calls == ["start", "start", "stop into panel"])
+        #expect(panel.strays.isEmpty)
+    }
+
+    /// A cancel whose panel never became key doesn't stop Wispr into the user's app either.
+    @Test func cancelWithThePanelNeverKeyLeavesWisprListening() async throws {
+        panel.keyDelay = nil
+        let talk = talk
+        try talk.begin()
+        talk.cancel()
+        await talk.released()
+        #expect(wispr.calls == ["start"])
+        #expect(!talk.holdsFocus)
+        #expect(focus.restored == [42])
+        #expect(panel.strays.isEmpty)
     }
 
     @Test func cancelStopsWisprIntoThePanelAndSendsNothing() async throws {
         let talk = talk
         try talk.begin()
         talk.cancel()
-        #expect(apple.events == ["start", "cancel"])
+        #expect(apple.events == ["cancel"])
         #expect(!panel.visible)
         await talk.released()
         #expect(wispr.calls == ["start", "stop into panel"])
@@ -293,6 +359,7 @@ struct PushToTalkTests {
         wispr.pasteDelay = .milliseconds(50)
         try talk.begin()
         #expect(panel.visible)
+        try? await Task.sleep(for: .milliseconds(150))  // Past restartGrace, so Wispr started for this hold.
         #expect(await talk.end().heard?.listener == .wispr)
         _ = await first.value
         #expect(focus.restored == [42])
@@ -345,7 +412,8 @@ struct PushToTalkTests {
     }
 
     /// Holding again while the last hold is still finishing: the new hold owns the pill; the old one hands off
-    /// nothing itself and doesn't hide the new pill. Its words lead the new hold's, in one message.
+    /// nothing itself and doesn't hide the new pill. Its words lead the new hold's, in one message, and its own key-up
+    /// resolves `.dropped` once the new hold's key-up has taken them.
     @Test func aNewHoldWhileTheLastIsFinishingSendsBothAsOneMessage() async throws {
         wispr.isRunning = false
         apple.finishDelay = .milliseconds(200)
@@ -355,13 +423,32 @@ struct PushToTalkTests {
         try? await Task.sleep(for: .milliseconds(30))
         apple.transcript = "and search for cats"
         try talk.begin()
-        #expect(await first.value == .dropped)
         #expect(panel.visible)
         #expect(talk.listener == .apple)
         #expect(await talk.end() == .heard(PushToTalk.Heard("open safari please and search for cats", .apple)))
+        #expect(await first.value == .dropped)
         #expect(!panel.visible)
         #expect(talk.listener == nil)
         #expect(!talk.gatesInput)
+    }
+
+    /// Pressed again right after key-up (no gap), or while the last hold's transcript is still coming: the last hold's
+    /// stop can't reach the new hold's recognizer, and what the last hold heard leads the new hold's words.
+    @Test(arguments: [0, 30])
+    func aRepressKeepsTheNewHoldListeningAndTheLastHoldsWords(gapMilliseconds: Int) async throws {
+        wispr.isRunning = false
+        apple.finishDelay = .milliseconds(200)
+        let talk = talk
+        try talk.begin()
+        let first = talk.keyUp()
+        if gapMilliseconds > 0 { try? await Task.sleep(for: .milliseconds(gapMilliseconds)) }
+        apple.transcript = "and search for cats"
+        try talk.begin()
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(apple.listening)
+        #expect(apple.events == ["start", "stop", "start"])
+        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari please and search for cats", .apple)))
+        #expect(await first?.value == .dropped)
     }
 
     /// Wispr had pasted (still settling) when the user pressed again: that text leads the new hold's paste.
@@ -372,14 +459,15 @@ struct PushToTalkTests {
         while panel.text.isEmpty { try? await Task.sleep(for: .milliseconds(2)) }
         wispr.pastes = ["search for cats"]
         try talk.begin()
-        #expect(await first.value == .dropped)
         #expect(await talk.end() == .heard(PushToTalk.Heard("open safari search for cats", .wispr)))
+        #expect(await first.value == .dropped)
         #expect(focus.restored == [42])
     }
 
-    /// Wispr was stopped but hadn't pasted when the user pressed again; its paste lands in the field during the new hold.
-    /// It is the first hold's text, once, ahead of the new hold's: not the Apple fallback as well.
-    @Test func aLateWisprPasteDuringTheNextHoldIsTheFirstHoldsTextOnce() async throws {
+    /// Wispr was stopped but hadn't pasted when the user pressed again: a start right after a stop loses what Wispr is
+    /// still transcribing, so the new hold holds back start-hands-free until that paste lands. It is the first hold's
+    /// text, once, ahead of the new hold's: not the Apple fallback as well.
+    @Test func aRepressWaitsForTheLastHoldsPasteBeforeRestartingWispr() async throws {
         wispr.pasteDelay = .milliseconds(100)
         let talk = talk
         try talk.begin()
@@ -389,11 +477,272 @@ struct PushToTalkTests {
         wispr.pastes = ["search for cats"]
         wispr.pasteDelay = .milliseconds(20)
         try talk.begin()
-        try? await Task.sleep(for: .milliseconds(120))
-        #expect(panel.text == "open safari")
-        #expect(await first.value == .dropped)
+        #expect(wispr.calls == ["start", "stop into panel"])
+        try? await Task.sleep(for: .milliseconds(150))
+        #expect(wispr.calls == ["start", "stop into panel", "start"])
+        #expect(lines.lines.contains("an earlier hold's paste landed before Wispr restarted"))
+        #expect(panel.text.isEmpty)
         #expect(await talk.end() == .heard(PushToTalk.Heard("open safari search for cats", .wispr)))
+        #expect(await first.value == .dropped)
         #expect(panel.strays.isEmpty)
+    }
+
+    /// The last hold's paste is slower than restartGrace: Wispr starts at the grace, and that paste lands only after
+    /// the new hold's stop. Wispr pastes in stop order, so the first paste is the last hold's and the next is this one's.
+    @Test func anOwedPasteAfterTheNextStopIsNotTakenForTheNextHolds() async throws {
+        wispr.pasteDelay = .milliseconds(400)
+        let talk = talk(pasteDeadline: .seconds(1))
+        try talk.begin()
+        let first = Task { await talk.end() }
+        try? await Task.sleep(for: .milliseconds(40))
+        wispr.pastes = ["search for cats"]
+        // Lands after the last hold's paste however late this hold's stop comes: Wispr pastes in stop order.
+        wispr.pasteDelay = .milliseconds(350)
+        try talk.begin()
+        #expect(await until { wispr.calls.count == 3 })
+        #expect(wispr.calls == ["start", "stop into panel", "start"])
+        #expect(panel.text.isEmpty)
+        let started = ContinuousClock.now
+        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari search for cats", .wispr)))
+        #expect(ContinuousClock.now - started < .milliseconds(700))  // Its own paste (~400 ms), not the 1 s deadline.
+        #expect(await first.value == .dropped)
+        #expect(panel.strays.isEmpty)
+    }
+
+    /// Let go while the new hold still waited to start Wispr: no stray start or stop, and the last hold's words still
+    /// go, once its paste lands.
+    @Test func lettingGoBeforeWisprRestartsSendsTheLastHoldsWordsAlone() async throws {
+        wispr.pasteDelay = .milliseconds(100)
+        let talk = talk
+        try talk.begin()
+        let first = Task { await talk.end() }
+        try? await Task.sleep(for: .milliseconds(30))
+        try talk.begin()
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari", .wispr)))
+        #expect(await first.value == .dropped)
+        #expect(wispr.calls == ["start", "stop into panel"])
+        #expect(focus.restored == [42])
+        #expect(!talk.holdsFocus)
+        #expect(!talk.gatesInput)
+        #expect(lines.lines.contains("let go before Wispr started"))
+    }
+
+    /// Key-up lets go of the hold before anything is awaited, so a press straight after it is a new hold (taking the
+    /// last one's words), never a repeat of the one still held.
+    @Test func aPressRightAfterKeyUpIsANewHold() async throws {
+        let talk = talk
+        try talk.begin()
+        let first = talk.keyUp()
+        #expect(talk.listener == nil)
+        #expect(talk.gatesInput)
+        try talk.begin()
+        #expect(talk.listener == .wispr)
+        #expect(lines.lines.contains("pressed again while the last hold was finishing; its words lead this hold's message"))
+        // The first hold's Wispr was never stopped: it kept listening, and the one paste has both holds' words.
+        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari", .wispr)))
+        #expect(await first?.value == .dropped)
+        #expect(wispr.calls == ["start", "start", "stop into panel"])
+    }
+
+    /// A cancelled hold's paste landing while the next hold is still held is the words the user cancelled: it is cleared
+    /// from the field as it lands and never leaks into the next hold.
+    @Test func aCancelledHoldsLatePasteDuringTheNextHoldIsDiscarded() async throws {
+        wispr.pasteDelay = .milliseconds(400)
+        let talk = talk(pasteDeadline: .seconds(1))
+        try talk.begin()
+        talk.cancel()
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(wispr.calls == ["start", "stop into panel"])
+        wispr.pastes = ["search for cats"]
+        wispr.pasteDelay = .milliseconds(100)
+        try talk.begin()
+        #expect(await until { wispr.calls.count == 3 })
+        #expect(wispr.calls == ["start", "stop into panel", "start"])
+        #expect(await until(.seconds(1)) { lines.lines.contains("discarded a cancelled hold's paste that landed during this hold") })
+        #expect(panel.text.isEmpty)
+        #expect(await talk.end() == .heard(PushToTalk.Heard("search for cats", .wispr)))
+        #expect(panel.strays.isEmpty)
+    }
+
+    /// Pressed again within restartGrace of a cancel: Wispr waits for the cancelled hold's paste, which is thrown away
+    /// as it lands, then starts for the new hold.
+    @Test func aCancelledHoldsPasteDuringTheRestartGraceIsDiscarded() async throws {
+        wispr.pasteDelay = .milliseconds(80)
+        let talk = talk
+        try talk.begin()
+        talk.cancel()
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(wispr.calls == ["start", "stop into panel"])
+        wispr.pastes = ["search for cats"]
+        wispr.pasteDelay = .milliseconds(30)
+        try talk.begin()
+        #expect(wispr.calls == ["start", "stop into panel"])
+        try? await Task.sleep(for: .milliseconds(140))
+        #expect(wispr.calls == ["start", "stop into panel", "start"])
+        #expect(lines.lines.contains("an earlier hold's paste landed before Wispr restarted"))
+        #expect(panel.text.isEmpty)
+        #expect(await talk.end() == .heard(PushToTalk.Heard("search for cats", .wispr)))
+        #expect(panel.strays.isEmpty)
+    }
+
+    /// A cancelled hold that heard nothing never pastes. A new hold started past restartGrace but within the cancelled
+    /// hold's paste deadline (as at 1 s after a real cancel) gets its own paste, even though it lands inside that deadline.
+    @Test func aSilentCancelledHoldDoesNotSwallowTheNextHoldsWords() async throws {
+        wispr.pasteDelay = nil
+        let talk = talk
+        try talk.begin()
+        talk.cancel()
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(wispr.calls == ["start", "stop into panel"])
+        // Past restartGrace (counted from the stop, up to 30 ms after the cancel), within the cancelled hold's paste deadline.
+        try? await Task.sleep(for: .milliseconds(190))
+        wispr.pastes = ["search for cats"]
+        wispr.pasteDelay = .milliseconds(30)
+        try talk.begin()
+        #expect(wispr.calls == ["start", "stop into panel", "start"])
+        try? await Task.sleep(for: .milliseconds(30))
+        let started = ContinuousClock.now
+        #expect(await talk.end() == .heard(PushToTalk.Heard("search for cats", .wispr)))
+        #expect(ContinuousClock.now - started < .milliseconds(290))  // Its own paste, not the deadline.
+        #expect(lines.lines.contains("a cancelled hold's paste never landed; what lands after this hold's stop is this hold's"))
+        #expect(panel.strays.isEmpty)
+    }
+
+    /// The same once key-up had already stopped Wispr: a cancel while it finishes still owes the paste to no one.
+    @Test func aCancelWhileFinishingKeepsItsLatePasteOutOfTheNextHold() async throws {
+        wispr.pasteDelay = .milliseconds(250)
+        let talk = talk
+        try talk.begin()
+        let first = Task { await talk.end() }
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(wispr.calls == ["start", "stop into panel"])
+        talk.cancel()
+        #expect(await first.value == .dropped)
+        wispr.pastes = ["search for cats"]
+        wispr.pasteDelay = .milliseconds(100)
+        try talk.begin()
+        try? await Task.sleep(for: .milliseconds(300))
+        #expect(panel.text.isEmpty)
+        #expect(await talk.end() == .heard(PushToTalk.Heard("search for cats", .wispr)))
+        #expect(panel.strays.isEmpty)
+    }
+
+    /// Right ⌥ + a key mid-hold: Wispr stops where the user is, the pill goes, and focus never leaves the user's app.
+    @Test func abandonStopsWisprWithoutTakingFocus() async throws {
+        let talk = talk
+        try talk.begin()
+        let started = ContinuousClock.now
+        talk.abandon()
+        #expect(wispr.calls == ["start", "stop elsewhere"])
+        #expect(!panel.visible)
+        #expect(!panel.events.contains("focus"))
+        #expect(talk.listener == nil)
+        #expect(!talk.holdsFocus)
+        #expect(!talk.gatesInput)
+        await talk.released()
+        #expect(await talk.end() == .dropped)
+        #expect(ContinuousClock.now - started < .milliseconds(100))
+        #expect(focus.restored.isEmpty)
+        talk.abandon()
+        #expect(wispr.calls == ["start", "stop elsewhere"])
+    }
+
+    @Test func abandonOnAppleCancelsTheRecognizer() async throws {
+        wispr.isRunning = false
+        let talk = talk
+        try talk.begin()
+        talk.abandon()
+        #expect(apple.events == ["start", "cancel"])
+        #expect(!apple.listening)
+        #expect(panel.events == ["show Apple", "hide"])
+        #expect(!talk.gatesInput)
+        #expect(await talk.end() == .dropped)
+    }
+
+    /// Pressed again right after a chord: whatever the abandoned Wispr pastes isn't taken for this hold's words.
+    /// Its start waits out `restartGrace`, which (as with real Wispr: 600 ms against ~450 ms) outlasts the abandoned
+    /// paste, so that paste lands in the user's app, never in this hold's session or panel.
+    @Test func aHoldRightAfterAnAbandonGetsOnlyItsOwnWords() async throws {
+        wispr.pasteDelay = .milliseconds(60)
+        wispr.pastes = ["ignored"]
+        let talk = talk
+        try talk.begin()
+        talk.abandon()
+        wispr.pastes = ["search for cats"]
+        try talk.begin()
+        #expect(wispr.calls == ["start", "stop elsewhere"])
+        #expect(await until { wispr.calls.count == 3 })
+        // The abandoned paste lands before this hold lets go, however late a loaded machine runs it.
+        #expect(await until { panel.strays == ["ignored"] })
+        #expect(await talk.end() == .heard(PushToTalk.Heard("search for cats", .wispr)))
+        #expect(panel.strays == ["ignored"])
+        #expect(!talk.holdsFocus)
+    }
+
+    /// The panel was key for an earlier hold's paste when a quick re-press turned out to be a shortcut: the earlier
+    /// hold's words still land in the panel and are sent, and only then does focus go back.
+    @Test func abandonWhileAnEarlierHoldsPasteIsOwedStillSendsItsWords() async throws {
+        wispr.pasteDelay = .milliseconds(400)
+        let talk = talk(pasteDeadline: .seconds(1))
+        try talk.begin()
+        let first = Task { await talk.end() }
+        #expect(await until { talk.holdsFocus && panel.isKey && wispr.calls.count == 2 })
+        try talk.begin()
+        talk.abandon()
+        #expect(!panel.visible)
+        #expect(talk.holdsFocus)
+        #expect(talk.gatesInput)
+        #expect(await first.value == .heard(PushToTalk.Heard("open safari", .wispr)))
+        #expect(wispr.calls == ["start", "stop into panel"])
+        #expect(panel.strays.isEmpty)
+        #expect(!talk.holdsFocus)
+        #expect(focus.restored == [42])
+        #expect(!talk.gatesInput)
+    }
+
+    /// The re-press's Wispr had started (the earlier paste was in) when it turned out to be a shortcut: the earlier
+    /// hold's words are sent, and the abandoned hold's paste is swallowed by the panel before focus goes back.
+    @Test func abandonAfterTheRepressStartedWisprSendsTheEarlierWordsAndSwallowsItsOwn() async throws {
+        wispr.pasteDelay = .milliseconds(60)
+        let talk = talk(pasteDeadline: .seconds(1))
+        try talk.begin()
+        let first = Task { await talk.end() }
+        #expect(await until { talk.holdsFocus && panel.isKey && wispr.calls.count == 2 })
+        try talk.begin()
+        #expect(await until { wispr.calls.count == 3 })
+        wispr.pastes = ["shortcut noise"]
+        talk.abandon()
+        #expect(await first.value == .heard(PushToTalk.Heard("open safari", .wispr)))
+        await talk.released()
+        #expect(wispr.calls == ["start", "stop into panel", "start", "stop into panel"])
+        #expect(panel.strays.isEmpty)
+        #expect(panel.text.isEmpty)
+        #expect(!talk.holdsFocus)
+        #expect(focus.restored == [42])
+        #expect(!talk.gatesInput)
+    }
+
+    /// Stop while a Wispr hold is held (focus still in the user's app): the panel takes focus so the cancelled words land there.
+    @Test func cancelWhileHeldTakesFocusToSwallowThePaste() async throws {
+        let talk = talk
+        try talk.begin()
+        #expect(!talk.holdsFocus)
+        talk.cancel()
+        #expect(talk.holdsFocus)
+        await talk.released()
+        #expect(wispr.calls == ["start", "stop into panel"])
+        #expect(panel.strays.isEmpty)
+        #expect(focus.restored == [42])
+        #expect(!talk.holdsFocus)
+    }
+
+    @Test func defaultTimingSettlesFastButWaitsForSlowWispr() {
+        let timing = PushToTalk.Timing()
+        #expect(timing.settle == .milliseconds(100))
+        #expect(timing.pasteDeadline == .seconds(3))
+        #expect(timing.restartGrace == .milliseconds(600))
+        #expect(timing.keyWait == .seconds(1))
     }
 
     /// The first hold's Wispr was never stopped (its panel wasn't key yet), so Wispr kept listening through the new
@@ -407,8 +756,8 @@ struct PushToTalkTests {
         #expect(wispr.calls == ["start"])
         wispr.pastes = ["open safari and search for cats"]
         try talk.begin()
-        #expect(await first.value == .dropped)
         #expect(await talk.end() == .heard(PushToTalk.Heard("open safari and search for cats", .wispr)))
+        #expect(await first.value == .dropped)
     }
 
     /// A press that fails to start doesn't leave the first hold's words waiting to lead some later message.

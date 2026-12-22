@@ -59,6 +59,14 @@ public struct Drawing: Codable, Sendable, Equatable {
     }
 }
 
+/// What Claude's own pointer does on arriving at a point.
+public enum CursorAction: String, Codable, Sendable, Equatable {
+    case move, click, scroll, dragStart, dragEnd
+
+    /// Actions that ripple on arrival.
+    public var ripples: Bool { [.click, .scroll, .dragStart].contains(self) }
+}
+
 public enum OverlayRequest: Codable, Sendable, Equatable {
     case draw(Drawing)
     case clear
@@ -75,6 +83,9 @@ public enum OverlayRequest: Codable, Sendable, Equatable {
     case requestClaudeCode(task: String, reason: String, cwd: String?)
     /// Claude hangs up the hands-free call because the user said the user's done.
     case endCall(reason: String)
+    /// Claude's own pointer glides to a global top-left point, then does `action`.
+    case cursorMove(x: Double, y: Double, action: CursorAction?)
+    case cursorHide
 
     /// Requests that ask the user for something or end the user's call: only Stardive's own MCP process may send these, never a
     /// script or `stardive act`.
@@ -102,6 +113,8 @@ public struct OverlayHooks {
     public var requestConnector: (String, String) -> String? = { _, _ in "connectors aren't available here" }
     /// Returns an error message, or nil once the call is ending.
     public var endCall: (String) -> String? = { _ in "No call is active." }
+    public var cursorMove: (CGPoint, CursorAction?) -> Void = { _, _ in }
+    public var cursorHide: () -> Void = {}
 
     public init(say: @escaping (Bubble) -> Void, inputPaused: @escaping () -> Bool, saidHost: @escaping (String) -> Bool,
                 isLive: @escaping () -> Bool, step: @escaping (String) -> Void = { _ in }) {
@@ -143,9 +156,9 @@ public struct DrawingBoard: Sendable {
     public mutating func apply(_ request: OverlayRequest, _ hooks: OverlayHooks) -> OverlayReply {
         if request.isPrivileged, !hooks.trusted { return OverlayReply(error: "Only Stardive's own tools can ask for that.") }
         switch request {
-        case .draw, .clear, .say, .step, .requestConnector, .endCall:
+        case .draw, .clear, .say, .step, .requestConnector, .endCall, .cursorMove:
             guard hooks.isLive() else { return OverlayReply(error: "No Stardive task is running.") }
-        case .inputGate, .saidHost:
+        case .inputGate, .saidHost, .cursorHide:
             break
         case .requestClaudeCode:
             return OverlayReply(error: "Claude Code subtasks need the Stardive app")
@@ -170,6 +183,12 @@ public struct DrawingBoard: Sendable {
         case .endCall(let reason):
             if let error = hooks.endCall(reason) { return OverlayReply(error: error) }
             return OverlayReply(said: true)
+        case .cursorMove(let x, let y, let action):
+            hooks.cursorMove(CGPoint(x: x, y: y), action)
+            return OverlayReply()
+        case .cursorHide:
+            hooks.cursorHide()
+            return OverlayReply()
         case .draw(let drawing):
             let id = "d\(nextID)"
             nextID += 1

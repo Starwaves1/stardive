@@ -82,6 +82,20 @@ struct SettingsTests {
         #expect(StardiveSettings().sessionOptions(SessionOptions()).memory != nil)
     }
 
+    @Test func opusFastSavesAndRunsAsOpusWithFastMode() throws {
+        var s = StardiveSettings()
+        s.model = .opusFast
+        try file.save(s)
+        #expect(file.load(legacy: noLegacy).settings.model == .opusFast)
+        let raw = try JSONSerialization.jsonObject(with: Data(contentsOf: file.url)) as? [String: Any]
+        #expect(raw?["model"] as? String == "opus-fast")
+        let options = s.sessionOptions(SessionOptions())
+        #expect(options.model == "opus" && options.fastMode)
+        #expect(StardiveSettings.Model.allCases.filter(\.isFastMode) == [.opusFast])
+        #expect(StardiveSettings.Model.allCases.map(\.cliModel) == ["sonnet", "opus", "haiku", "opus"])
+        #expect(!StardiveSettings().sessionOptions(SessionOptions()).fastMode)
+    }
+
     @Test func memoryOffHidesTheMemoryTools() async {
         let off = StardiveTools(desktop: RecordingDesktop(), overlay: RecordingOverlay(), memory: nil, log: { _ in })
         #expect(!off.offered.contains { $0["name"]?.string?.hasPrefix("memory_") == true })

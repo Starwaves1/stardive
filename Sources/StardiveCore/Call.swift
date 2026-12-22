@@ -151,18 +151,36 @@ public enum CallStatus: Sendable, Equatable {
     case dictating
     /// The mic changed or the recognizer failed; listening restarts.
     case reconnecting
+    /// The call started or resumed and the mic is opening (a Bluetooth headset can take seconds to switch).
+    case connecting
 
     public enum Change: Sendable, Equatable { case pause, resume }
 
-    /// Checked every second on a call: pause while another app is on a call or the user's dictating, resume when it ends.
+    /// Anything but off: the call owns the mic, so a push-to-talk hold can't start.
+    public var isActive: Bool { self != .off }
+
+    /// The mic opened. True, and listening, when the call was still waiting for it; false when it was ended or paused
+    /// in the meantime, and the open is dropped.
+    public mutating func connected() -> Bool {
+        switch self {
+        case .connecting, .reconnecting:
+            self = .listening(partial: "")
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Checked every second on a call: pause while another app is on a call or the user's dictating, resume (by opening the
+    /// mic again) when it ends.
     public mutating func update(otherCall: Bool, dictating: Bool) -> Change? {
         let wanted: CallStatus? = otherCall ? .paused : dictating ? .dictating : nil
         switch (self, wanted) {
-        case (.listening, let pause?):
+        case (.listening, let pause?), (.connecting, let pause?), (.reconnecting, let pause?):
             self = pause
             return .pause
         case (.paused, nil), (.dictating, nil):
-            self = .listening(partial: "")
+            self = .connecting
             return .resume
         case (.paused, let pause?), (.dictating, let pause?):
             self = pause
@@ -181,11 +199,31 @@ public enum CallStatus: Sendable, Equatable {
         case .paused: "Paused, you're in another call"
         case .dictating: "Paused while you dictate"
         case .reconnecting: "Reconnecting…"
+        case .connecting: "Connecting…"
         default: nil
         }
     }
 
     public static let pausedText = "Paused, you're in another call"
+}
+
+/// Each opening of the call's mic (start, resume, reconnect) is an attempt. Opening is asynchronous, so an attempt can
+/// finish after the call ended, paused or opened again; only the current one may take the mic.
+public struct CallAttempts: Sendable, Equatable {
+    public private(set) var current: UInt64 = 0
+
+    public init() {}
+
+    /// A new attempt, superseding any still in flight.
+    public mutating func begin() -> UInt64 {
+        current &+= 1
+        return current
+    }
+
+    /// The call ended or paused: no attempt in flight may take the mic.
+    public mutating func invalidate() { current &+= 1 }
+
+    public func isCurrent(_ attempt: UInt64) -> Bool { attempt == current }
 }
 
 /// What the user is saying right now on a call: Stardive's input waits while the user speaks, and a stop phrase acts on the partial

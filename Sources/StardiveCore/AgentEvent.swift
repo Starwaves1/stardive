@@ -13,6 +13,29 @@ public enum AgentEvent: Sendable, Equatable {
     case session(String)
 }
 
+/// Fast mode as claude reports it on its init and `result` lines (`fast_mode_state`, `fast_mode_disabled_reason`).
+/// A result reaches Stardive whole as `.usage`, so read it from there.
+public struct FastModeStatus: Sendable, Equatable {
+    /// "on" or "off" (other values may come).
+    public var state: String
+    /// Why it's off, such as "extra_usage_disabled" or "sdk_opt_in_required"; nil when on.
+    public var disabledReason: String?
+    /// The result's `usage.speed`: "fast" or "standard"; nil on init lines.
+    public var speed: String?
+
+    public init(state: String, disabledReason: String? = nil, speed: String? = nil) {
+        (self.state, self.disabledReason, self.speed) = (state, disabledReason, speed)
+    }
+
+    /// Nil when the line says nothing about fast mode.
+    public init?(_ line: JSONValue) {
+        guard let state = line["fast_mode_state"]?.string else { return nil }
+        self.init(state: state, disabledReason: line["fast_mode_disabled_reason"]?.string, speed: line["usage"]?["speed"]?.string)
+    }
+
+    public var isOn: Bool { state == "on" }
+}
+
 public enum StreamJSON {
     /// Parses one stdout line. Unknown or malformed lines yield no events.
     public static func events(fromLine line: some StringProtocol) -> [AgentEvent] {
@@ -62,7 +85,7 @@ public enum StreamJSON {
             let usage: [AgentEvent] = msg["modelUsage"] != nil || msg["model_usage_since_last_result"] != nil ? [.usage(.object(msg))] : []
             return usage + [.finished(
                 isError: msg["is_error"]?.bool ?? (msg["subtype"]?.string != "success"),
-                result: msg["result"]?.string ?? msg["subtype"]?.string ?? "",
+                result: msg["result"]?.string ?? "",
                 turns: msg["num_turns"]?.int ?? 0,
                 durationMs: msg["duration_ms"]?.int ?? 0
             )]

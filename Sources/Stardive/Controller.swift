@@ -26,6 +26,9 @@ final class Controller: ObservableObject {
             if conductor.replies != oldValue.replies { scheduleReplyExpiry() }
         }
     }
+    /// Drops a hold whose key-up never arrived, so a lost event can't leave the mic and pill on for good.
+    private var holdWatchdog: Task<Void, Never>?
+    private static let holdLimit: Duration = .seconds(180)
     @Published private(set) var call: CallStatus = .off
     @Published private(set) var history = ChatHistory()
     @Published private(set) var missingPermissions: [Permission] = Permission.missing
@@ -42,6 +45,7 @@ final class Controller: ObservableObject {
             guard settings != oldValue else { return }
             live.value = settings
             apply(settings)
+            if settings.model != oldValue.model { warnedFastFallback = false }
             if settings.launchAtLogin != oldValue.launchAtLogin { setLaunchAtLogin(settings.launchAtLogin) }
             do { try settingsFile.save(settings) } catch { log("settings not saved: \(error)") }
         }
@@ -55,8 +59,14 @@ final class Controller: ObservableObject {
     private let seen = SeenFrames()
     private let listener = CallListener()
     private var callWatch: Timer?
-    private var otherCall = OtherCallWatch(presentAtStart: [], at: Date())
+    /// Nil until the apps already on a call when this one started are known.
+    private var otherCall: OtherCallWatch?
+    private var checkingOtherCall = false
     private var callSpeech = CallSpeech()
+    /// Each call, so a check of the apps on the mic that lands after its call ended is dropped.
+    private var calls = CallAttempts()
+    /// Each opening of the call's mic, and each reconnect wait, so one that lands late is dropped.
+    private var callAttempts = CallAttempts()
     /// Memory changes show in the history once their result says whether they happened.
     private var memorySteps: [String: String] = [:]
     @Published private(set) var memoryTree: String?
@@ -83,6 +93,8 @@ final class Controller: ObservableObject {
     let usageLog = UsageLog()
     private var meter = UsageMeter()
     private var stepsThisTurn = 0
+    /// Opus Fast's fall back to standard speed is shown once a session, not on every turn.
+    private var warnedFastFallback = false
     let memory = MemoryStore()
     private var sending: Task<Void, Never>?
     private let keys = KeyWatcher()
@@ -109,7 +121,7 @@ final class Controller: ObservableObject {
         drawings.inputPaused = { [weak self] in (self?.voice.gatesInput ?? false) || (self?.callSpeech.speaking ?? false) }
         drawings.saidHost = { [weak self] in self?.conductor.named(host: $0) ?? false }
         drawings.isLive = { [weak self] in self?.session != nil }
-        drawings.holdReason = { [weak self] in self?.conductor.pendingConnector != nil ? "waiting for the user's answer" : nil }
+        drawings.holdReason = { [weak self] in self?.conductor.inputHold() }
         drawings.trusts = { [weak self] sender in
             guard let self else { return false }
             if mcpPID == nil { pinMCPServer() }
@@ -131,16 +143,8 @@ final class Controller: ObservableObject {
             }
         }
         keys.onTalkBegan = { [weak self] in self?.talkBegan() }
-        keys.onTalkEnded = { [weak self] in Task { await self?.talkEnded() } }
-        keys.onMouse = { [weak self] event in
-            guard let self, conductor.physicalMouse(event) else { return }
-            log("stopped by the user's mouse")
-            stop()
-        }
-        keys.onPointerMoved = { [weak self] p in
-            guard let self, conductor.replies.dismissed(byPointerAt: p) else { return }
-            conductor.replies.pointerMoved(to: p)
-        }
+        keys.onTalkEnded = { [weak self] in self?.talkEnded() }
+        keys.onTalkCancelled = { [weak self] in self?.abandonHold() }
         keys.onCallToggle = { [weak self] in self?.toggleCall(from: "hotkey") }
         listener.onPartial = { [weak self] partial in
             guard let self, case .listening = call else { return }
@@ -187,16 +191,19 @@ final class Controller: ObservableObject {
     }
 
     func stop() {
-        voice.cancel()
+        dropHold()
         closeSession(because: "the user stopped the task.")
-        isListening = false
         agentStatus = .stopped
         conductor.stopped(pointer: NSEvent.globalPointer, at: Date())
         log("stop")
     }
 
     private func apply(_ settings: StardiveSettings) {
-        keys.talkKey = settings.talkKey
+        if keys.talkKey != settings.talkKey {
+            // The old key's up would never be seen as the new key's: a hold on it now would never end.
+            if keys.resetTalk() || isListening { dropHold("talk key changed") }
+            keys.talkKey = settings.talkKey
+        }
         ThemeNow.holdKey = settings.talkKey
         keys.callHotkey = settings.callHotkey
         conductor.requireWakeWord = settings.callWakeWord
@@ -259,7 +266,7 @@ final class Controller: ObservableObject {
         subtaskMeter = UsageMeter()
         subtaskSteps = 0
         do {
-            started = try ClaudeCodeTask.start(task: task, model: settings.model.rawValue, directory: directory, onEvent: { [weak self] event in
+            started = try ClaudeCodeTask.start(task: task, model: settings.model.cliModel, fastMode: settings.model.isFastMode, directory: directory, onEvent: { [weak self] event in
                 Task { @MainActor in self?.subtaskEvent(event) }
             }, onExit: { [weak self] state in
                 Task { @MainActor in self?.finishSubtask(OverlayReply(error: "Claude Code stopped (\(state))")) }
@@ -288,6 +295,7 @@ final class Controller: ObservableObject {
             subtaskSteps += 1
             history.step(StepSummary.claudeCode(name, input), at: Date())
         case .usage(let result):
+            warnIfFastFellBack(result)
             guard var record = subtaskMeter.record(result, steps: subtaskSteps, at: Date()) else { return }
             record.source = "claude-code"
             try? usageLog.append(record)
@@ -310,7 +318,19 @@ final class Controller: ObservableObject {
         closePrompt()
         session?.stop()
         session = nil
+        warnedFastFallback = false
+        drawings.hideCursor()
         InputReset.releaseHeld()
+    }
+
+    /// Opus Fast runs at standard speed when claude turns fast mode off (most often: Extra Usage is off in the user's account).
+    private func warnIfFastFellBack(_ result: JSONValue) {
+        guard settings.model.isFastMode, !warnedFastFallback, let fast = FastModeStatus(result), !fast.isOn else { return }
+        warnedFastFallback = true
+        log("opus fast fell back to standard: \(fast.disabledReason ?? fast.state)")
+        notify(fast.disabledReason == "extra_usage_disabled"
+            ? "Opus Fast ran at standard speed (turn on Extra Usage in Claude)."
+            : "Opus Fast ran at standard speed (\(fast.disabledReason ?? fast.state)).")
     }
 
     private func finishSubtask(_ reply: OverlayReply) {
@@ -419,29 +439,59 @@ final class Controller: ObservableObject {
         endCall(from: "menu")
     }
 
+    /// The call takes the mic at once (no hold can start while it connects); the mic opens off the main thread.
     private func startCall() {
         refreshPermissions()
         guard missingPermissions.isEmpty else { return onNeedsAttention() }
-        if isListening {
-            // The call takes the mic: a hold in progress is dropped and its pill goes.
-            voice.cancel()
-            isListening = false
-            log("hold dropped: call starting")
-        }
         do {
-            try listener.start(silence: settings.callSilence)
+            try listener.preflight()
         } catch {
             return notify("\(error)")
         }
+        if isListening || voice.gatesInput {
+            // The call takes the mic: a hold in progress or still finishing is dropped and its pill goes.
+            dropHold("call starting")
+        }
         conductor.startCall()
-        call = .listening(partial: "")
-        let others = CallDetector.callers(among: AudioProcesses.users(), stardivePID: getpid())
-        otherCall = OtherCallWatch(presentAtStart: others.map(\.callKey), at: Date())
-        let other = others.first
+        call = .connecting
+        callSpeech.resolved()
+        otherCall = nil
+        let thisCall = calls.begin()
+        callWatch?.invalidate()
         callWatch = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.checkOtherCall() }
         }
-        log("call started" + (other.map { " while \($0.name.isEmpty ? $0.bundleID : $0.name) holds the mic; not pausing for it" } ?? ""))
+        log("call started")
+        connectCall("call listening") { [weak self] error in self?.reconnectCall(error) }
+        Task { [weak self] in
+            let users = await AudioProcesses.usersOffMain()
+            guard let self, calls.isCurrent(thisCall), conductor.onCall else { return }
+            let others = CallDetector.callers(among: users, stardivePID: getpid())
+            otherCall = OtherCallWatch(presentAtStart: others.map(\.callKey), at: Date())
+            if let other = others.first {
+                log("call started while \(other.name.isEmpty ? other.bundleID : other.name) holds the mic; not pausing for it")
+            }
+        }
+    }
+
+    /// Opens the call's mic. It takes effect only if nothing ended, paused or reopened the call in the meantime;
+    /// otherwise the listener has already closed what it opened.
+    private func connectCall(_ connected: String, failed: @escaping (String) -> Void) {
+        let attempt = callAttempts.begin()
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await listener.start(silence: settings.callSilence)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard callAttempts.isCurrent(attempt), conductor.onCall else { return }
+                return failed("\(error)")
+            }
+            guard callAttempts.isCurrent(attempt) else { return }
+            guard conductor.onCall, call.connected() else { return listener.stop() }
+            log(connected)
+        }
     }
 
     /// Claude hangs up because the user said the user's done: a short goodbye, then the same cleanup as End call, after the tool
@@ -459,11 +509,15 @@ final class Controller: ObservableObject {
     private func endCall(goodbye: String = "Call ended.", from source: String) {
         callWatch?.invalidate()
         callWatch = nil
+        calls.invalidate()
+        callAttempts.invalidate()
+        otherCall = nil
         listener.stop()
+        callSpeech.resolved()
         if conductor.endCall() { closeSession(because: "The call ended.") }
         call = .off
         agentStatus = .ready
-        say(goodbye)
+        notify(goodbye)
         log("call ended (\(source))")
     }
 
@@ -474,18 +528,16 @@ final class Controller: ObservableObject {
         listener.stop()
         callSpeech.resolved()
         call = .reconnecting
+        let waiting = callAttempts.begin()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5 * Double(attempt)) { [weak self] in
-            MainActor.assumeIsolated { self?.retryListening(attempt) }
+            MainActor.assumeIsolated { self?.retryListening(attempt, waiting: waiting) }
         }
     }
 
-    private func retryListening(_ attempt: Int) {
-        guard conductor.onCall, call == .reconnecting else { return }
-        do {
-            try listener.start(silence: settings.callSilence)
-            call = .listening(partial: "")
-        } catch {
-            if attempt < 4 { reconnectCall("\(error)", attempt: attempt + 1) } else { notify("Lost the microphone. End the call and start it again.") }
+    private func retryListening(_ attempt: Int, waiting: UInt64) {
+        guard conductor.onCall, call == .reconnecting, callAttempts.isCurrent(waiting) else { return }
+        connectCall("call reconnected") { [weak self] error in
+            if attempt < 4 { self?.reconnectCall(error, attempt: attempt + 1) } else { self?.notify("Lost the microphone. End the call and start it again.") }
         }
     }
 
@@ -500,22 +552,32 @@ final class Controller: ObservableObject {
         stop()
     }
 
+    /// Every second on a call. CoreAudio is asked off the main thread; a check still waiting on it skips this one.
     private func checkOtherCall() {
-        let users = AudioProcesses.users()
+        guard !checkingOtherCall, otherCall != nil else { return }
+        checkingOtherCall = true
+        let thisCall = calls.current
+        Task { [weak self] in
+            let users = await AudioProcesses.usersOffMain()
+            guard let self else { return }
+            checkingOtherCall = false
+            guard calls.isCurrent(thisCall), conductor.onCall, otherCall != nil else { return }
+            applyOtherCall(users)
+        }
+    }
+
+    private func applyOtherCall(_ users: [AudioUser]) {
         let callers = CallDetector.callers(among: users, stardivePID: getpid())
-        let pauses = otherCall.pauses(callers.map(\.callKey), at: Date())
-        let other = callers.first { !otherCall.isExcused($0.callKey) }
+        let pauses = otherCall?.pauses(callers.map(\.callKey), at: Date()) ?? false
+        let other = callers.first { otherCall?.isExcused($0.callKey) == false }
         switch call.update(otherCall: settings.autoPauseInCalls && pauses, dictating: CallDetector.dictating(among: users)) {
         case .pause?:
+            callAttempts.invalidate()
             listener.stop()
+            callSpeech.resolved()
             log("call paused: \(other?.name ?? "another call")")
         case .resume?:
-            do {
-                try listener.start(silence: settings.callSilence)
-                log("call resumed")
-            } catch {
-                notify("\(error)")
-            }
+            connectCall("call resumed") { [weak self] error in self?.reconnectCall(error) }
         case nil:
             break
         }
@@ -528,27 +590,66 @@ final class Controller: ObservableObject {
             onNeedsAttention()
             return
         }
+        let began = Date()
+        defer {
+            let ms = Int(Date().timeIntervalSince(began) * 1000)
+            if ms > 100 { log("hold took \(ms) ms to start (key events wait behind it)") }
+        }
         do {
             try voice.begin()
             isListening = true
+            holdWatchdog?.cancel()
+            holdWatchdog = Task { [weak self] in
+                try? await Task.sleep(for: Self.holdLimit)
+                guard !Task.isCancelled, let self, isListening else { return }
+                // Ended like a key-up, not cancelled: a long dictation is still sent; a stuck silent hold says
+                // "Didn't catch that."
+                log("hold timed out after 180 s")
+                keys.resetTalk()
+                talkEnded()
+            }
         } catch {
             notify("\(error)")
         }
     }
 
-    /// Every key-up ends the hold it belongs to, so the mic and the pill never outlive it. A hold that was cancelled or
-    /// superseded while its words were still coming says nothing.
-    private func talkEnded() async {
-        guard voice.listener != nil else { return }
+    /// Cancels the hold held or still finishing: nothing it heard is sent and its pill goes.
+    private func dropHold(_ reason: String? = nil) {
+        holdWatchdog?.cancel()
+        holdWatchdog = nil
+        voice.cancel()
         isListening = false
-        switch await voice.end() {
-        case .heard(let heard):
-            log("heard \(heard.text.count) characters via \(heard.listener.rawValue)")
-            hear(heard.text)
-        case .nothing:
-            notify("Didn't catch that.")
-        case .dropped:
-            break
+        if let reason { log("hold dropped: \(reason)") }
+    }
+
+    /// The talk key turned out to be part of a shortcut (right ⌥ + a key): the hold goes without a word, and focus never
+    /// leaves the user's app.
+    private func abandonHold() {
+        holdWatchdog?.cancel()
+        holdWatchdog = nil
+        voice.abandon()
+        isListening = false
+        log("hold cancelled: chord")
+    }
+
+    /// Every key-up ends the hold it belongs to, so the mic and the pill never outlive it. A hold that was cancelled or
+    /// superseded while its words were still coming says nothing. The hold is let go before this returns, so a press
+    /// right after it always finds this hold finishing, never still held.
+    private func talkEnded() {
+        holdWatchdog?.cancel()
+        holdWatchdog = nil
+        guard let ending = voice.keyUp() else { return }
+        isListening = false
+        Task {
+            switch await ending.value {
+            case .heard(let heard):
+                log("heard \(heard.text.count) characters via \(heard.listener.rawValue)")
+                hear(heard.text)
+            case .nothing:
+                notify("Didn't catch that.")
+            case .dropped:
+                break
+            }
         }
     }
 
@@ -656,6 +757,7 @@ final class Controller: ObservableObject {
     private func startSession(with text: String, resume: String? = nil, fallback: String? = nil) {
         session?.stop()
         mcpPID = nil
+        warnedFastFallback = false
         sessionID = resume
         resumeFallback = resume == nil ? nil : fallback
         agentStatus = .working
@@ -722,6 +824,7 @@ final class Controller: ObservableObject {
             conductor.activity(at: Date())
             if tools.isEmpty { notify("Stardive's tools didn't load.") }
         case .usage(let result):
+            warnIfFastFellBack(result)
             guard let record = meter.record(result, steps: stepsThisTurn, at: Date()) else { break }
             stepsThisTurn = 0
             var line = record.line
@@ -747,10 +850,12 @@ final class Controller: ObservableObject {
         case .text(let text):
             conductor.activity(at: Date())
             say(text)
-        case .finished(_, let result, _, _):
+        case .finished(let isError, let result, _, _):
+            let result = isError && result.isEmpty ? "Something went wrong." : result
             history.stardiveSaid(result, at: Date())
+            drawings.hideCursor()
             logLength(conductor.finished(result, pointer: NSEvent.globalPointer, at: Date()))
-            log("task finished")
+            log(isError ? "task finished with an error" : "task finished")
         }
     }
 

@@ -55,10 +55,12 @@ public struct Conductor: Sendable {
         return true
     }
 
-    /// The request, or the keep-it offer, that was showing is gone with its task.
+    /// The request, the keep-it offer or the pause that was showing is gone with its task.
     public mutating func clearRequests() {
         pendingConnector = nil
         keepOffer = nil
+        toolsRunning = 0
+        stepSince = nil
     }
 
     /// The user's click on the request, or nil if none is waiting.
@@ -80,7 +82,7 @@ public struct Conductor: Sendable {
     public private(set) var onCall = false
     /// On calls, everything the user says needs "Stardive, …" first: new tasks and follow-ups alike.
     public var requireWakeWord = false
-    /// A Claude Code subtask is working: the user's clicks aren't a stop (Esc Esc and Stop still are) and it isn't stuck.
+    /// A Claude Code subtask is working: it isn't stuck however long it runs (Esc Esc and Stop still stop it).
     public var subtaskRunning = false
     /// A session started before the call hasn't been told it's on one.
     private var briefingOwed = false
@@ -97,7 +99,6 @@ public struct Conductor: Sendable {
     /// Once grants end when the task ends for good (the lifecycle's epoch moves), not when Claude merely asks the user
     /// something mid-task. This-session grants last until Stardive quits, the call ends, or 4 hours idle.
     public var grants = Grants()
-    public private(set) var mouse = MouseStop()
     /// What the user said during the current task, for checking hosts the user named.
     public private(set) var saidThisTask: [String] = []
     private var secureInput = false
@@ -123,8 +124,7 @@ public struct Conductor: Sendable {
     /// What finished speech does. A bare stop never waits for Claude.
     public mutating func heard(_ text: String, at now: Date) -> Speech {
         if onCall, Utterance.isEndCall(text) { return .endCall }
-        let answeringNo = replies.current?.stay == .answered && Utterance.isNo(text)
-        if Utterance.isStop(text), !answeringNo { return .stop }
+        if Utterance.isStop(text) { return .stop }
         if lifecycle.destination(at: now) == .startNew, Utterance.isBareAnswer(text) { return onCall ? .ignore : .bareAnswer }
         var text = text
         if onCall, requireWakeWord {
@@ -172,7 +172,7 @@ public struct Conductor: Sendable {
         return hadSession
     }
 
-    /// A follow-up that failed to send may be re-routed unless the task was ended on purpose (Stop, Esc Esc, the user's click,
+    /// A follow-up that failed to send may be re-routed unless the task was ended on purpose (Stop, Esc Esc,
     /// end call, quiet expiry) or a newer task started meanwhile. claude exiting or never starting doesn't count.
     public func mayRetry(sentIn task: Int) -> Bool {
         taskNumber == task
@@ -200,13 +200,10 @@ public struct Conductor: Sendable {
         return replies.finish(result, pointer: pointer, at: now)
     }
 
-    /// The user's own mouse event (Stardive's are filtered out by the caller). True when the running task should stop.
-    public mutating func physicalMouse(_ event: MouseStop.Event) -> Bool {
-        guard lifecycle.phase == .working, !subtaskRunning else {
-            mouse = MouseStop()
-            return false
-        }
-        return mouse.shouldStop(after: event)
+    /// Why an input tool must fail now instead of acting: a request waiting for the user's answer. The user's own mouse and keys never
+    /// hold or stop Claude; only Esc Esc, a spoken stop, Stop, or holding the talk key (which pauses input while the user speaks).
+    public func inputHold() -> String? {
+        pendingConnector != nil ? "waiting for the user's answer" : nil
     }
 
     /// Secure input hides keys from Stardive, so Esc Esc can't work; says so once each time it turns on during a task.
@@ -279,32 +276,6 @@ public struct Conductor: Sendable {
     }
 }
 
-/// The user's own mouse during a task: a click, or a drag past `dragLimit`, means stop.
-public struct MouseStop: Sendable, Equatable {
-    public enum Event: Sendable, Equatable {
-        case down(CGPoint), dragged(CGPoint), up(CGPoint)
-    }
-
-    public static let dragLimit: CGFloat = 150
-    private var downAt: CGPoint?
-
-    public init() {}
-
-    public mutating func shouldStop(after event: Event) -> Bool {
-        switch event {
-        case .down(let p):
-            downAt = p
-            return false
-        case .dragged(let p):
-            guard let start = downAt else { return false }
-            return hypot(p.x - start.x, p.y - start.y) > Self.dragLimit
-        case .up:
-            defer { downAt = nil }
-            return downAt != nil
-        }
-    }
-}
-
 extension Conductor {
-    public static let secureInputNotice = "Esc Esc is off here; click to stop"
+    public static let secureInputNotice = "Esc Esc is off here; hold the talk key and say stop"
 }

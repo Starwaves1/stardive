@@ -14,6 +14,8 @@ actor RecordingOverlay: Overlay {
     var calling = false
     var endedCall: String?
     var asking = false
+    /// Claude's pointer: every cursor request, in order.
+    var cursor: [OverlayRequest] = []
 
     func failing(_ message: String) { failure = message }
     func pause(_ on: Bool) { paused = on }
@@ -26,6 +28,7 @@ actor RecordingOverlay: Overlay {
         if let failure { throw DesktopError(failure) }
         switch request {
         case .inputGate, .saidHost, .step, .requestConnector, .requestClaudeCode, .endCall: break
+        case .cursorMove, .cursorHide: cursor.append(request)
         default: requests.append(request)
         }
         var spoken: [Bubble] = []
@@ -145,23 +148,24 @@ struct DrawingToolTests {
         #expect(sink.lines.contains("waited while the user talked"))
     }
 
-    @Test func holdingTheTalkKeyPausesInputButNotLooking() async {
-        let held = LockedFlag(true)
+    @Test func aVoiceHoldPausesInputButNotLooking() async {
+        await overlay.pause(true)
         let tools = StardiveTools(desktop: desktop, overlay: overlay, settle: .zero, gatePoll: .milliseconds(5),
-                              talkKeyHeld: { held.value }, seen: .testing, log: sink.write)
+                              seen: .testing, log: sink.write)
         #expect(await !tools.call("screenshot", [:]).isError)
         #expect(await !tools.call("draw_text", ["x": 1, "y": 1, "text": "a"]).isError)
         let call = Task { await tools.call("type", ["text": "hi"]) }
         try? await Task.sleep(for: .milliseconds(60))
         #expect(await desktop.actions.isEmpty)
-        held.value = false
+        await overlay.pause(false)
         #expect(await !call.value.isError)
         #expect(await desktop.actions == [.type("hi")])
     }
 
     @Test func talkingPastTheLimitFailsTheAction() async {
+        await overlay.pause(true)
         let tools = StardiveTools(desktop: desktop, overlay: overlay, settle: .zero, gatePoll: .milliseconds(5),
-                              pauseLimit: .milliseconds(50), talkKeyHeld: { true }, seen: .testing, log: sink.write)
+                              pauseLimit: .milliseconds(50), seen: .testing, log: sink.write)
         let out = await tools.call("click", ["x": 10, "y": 10])
         #expect(out.isError)
         #expect(text(out) == "Error: paused while you talk")
@@ -624,5 +628,72 @@ final class LockedPID: @unchecked Sendable {
     var value: pid_t {
         get { lock.withLock { _value } }
         set { lock.withLock { _value = newValue } }
+    }
+}
+
+/// Replies by the pointer go on Claude's display when Claude is working on another one than the user's pointer.
+struct ReplyAnchorTests {
+    let screens = [DisplayToolTests.main.frame, DisplayToolTests.left.frame]
+    /// the user's pointer on the built-in display; Claude acting on the DELL.
+    let theirs = CGPoint(x: 700, y: 400)
+    let claudes = CGPoint(x: -1000, y: 300)
+
+    /// As `Replies.say` pins a pointer reply.
+    func pinned(_ text: String = "Done") -> Bubble {
+        var replies = Replies()
+        replies.say(Bubble(text), pointer: theirs, at: Date())
+        return replies.current!.bubble
+    }
+
+    @Test func aReplyGoesBesideClaudesActionOnItsDisplay() {
+        let placed = ReplyAnchor.place(pinned(), pointer: theirs, agent: claudes, screens: screens)
+        #expect(placed.placement == .near(claudes))
+        let box = BubbleLayout.frame(CGSize(width: 100, height: 30), placement: placed.placement, pointer: theirs, screens: screens)
+        #expect(DisplayToolTests.left.frame.contains(box))
+    }
+
+    @Test func onTheSameDisplayItStaysByHisPointer() {
+        let bubble = pinned()
+        #expect(ReplyAnchor.place(bubble, pointer: theirs, agent: CGPoint(x: 100, y: 100), screens: screens) == bubble)
+    }
+
+    /// Pure voice Q&A: Claude hasn't acted, so there is nothing to anchor to.
+    @Test func withNoActionItStaysByHisPointer() {
+        let bubble = pinned()
+        #expect(ReplyAnchor.place(bubble, pointer: theirs, agent: nil, screens: screens) == bubble)
+    }
+
+    @Test func anUnpinnedPointerReplyUsesThePointerNow() {
+        let placed = ReplyAnchor.place(Bubble("Hi"), pointer: theirs, agent: claudes, screens: screens)
+        #expect(placed.placement == .near(claudes))
+        #expect(ReplyAnchor.place(Bubble("Hi"), pointer: claudes, agent: claudes, screens: screens).placement == .pointer)
+    }
+
+    /// A place Claude chose (a corner, or a tail it aims) is kept.
+    @Test func claudesOwnPlacementsStay() {
+        let corner = Bubble("Here", placement: .at(CGPoint(x: 10, y: 10)))
+        let tailed = Bubble("This", placement: .near(CGPoint(x: 20, y: 20)), tail: CGPoint(x: 20, y: 20))
+        #expect(ReplyAnchor.place(corner, pointer: theirs, agent: claudes, screens: screens) == corner)
+        #expect(ReplyAnchor.place(tailed, pointer: theirs, agent: claudes, screens: screens) == tailed)
+    }
+
+    @Test func anActionOffEveryDisplayChangesNothing() {
+        let bubble = pinned()
+        #expect(ReplyAnchor.place(bubble, pointer: theirs, agent: CGPoint(x: 9000, y: 9000), screens: screens) == bubble)
+    }
+
+    /// The task's last reply comes just after Claude's pointer hides, and still lands on Claude's display; later ones don't.
+    @Test func theAnchorOutlivesThePointerBriefly() {
+        var anchor = AgentAnchor()
+        #expect(anchor.point(at: 0) == nil)
+        anchor.moved(to: claudes)
+        #expect(anchor.point(at: 100) == claudes)
+        anchor.hidden(at: 100)
+        #expect(anchor.point(at: 100 + AgentAnchor.grace) == claudes)
+        #expect(anchor.point(at: 100.1 + AgentAnchor.grace) == nil)
+        anchor.hidden(at: 500)
+        #expect(anchor.point(at: 500) == nil)
+        anchor.moved(to: theirs)
+        #expect(anchor.point(at: 600) == theirs)
     }
 }

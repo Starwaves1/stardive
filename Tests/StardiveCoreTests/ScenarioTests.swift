@@ -43,14 +43,13 @@ struct ScenarioTests {
         #expect(c.lifecycle.phase == .working)
     }
 
-    @Test func passwordPageStopsByMouseAndWarnsAboutEsc() {
+    @Test func passwordPageWarnsThatEscEscIsOffAndSpeechStillStops() {
         var c = Conductor()
         _ = c.heard("log in to my bank", at: t0)
         c.secureInput(true, pointer: p, at: t0 + 3)
         #expect(c.replies.current?.bubble.text == Conductor.secureInputNotice)
-        _ = c.physicalMouse(.down(p))
-        let r7 = c.physicalMouse(.up(p))
-        #expect(r7)
+        let r1 = c.heard("stop", at: t0 + 4)
+        #expect(r1 == .stop)
     }
 
     @Test func escTwiceStopsATaskOrClearsTheScreen() {
@@ -107,7 +106,8 @@ struct StopRaceTests {
         c.sessionExited()
         #expect(c.mayRetry(sentIn: task))
         c.sessionExited()
-        #expect(c.heard("use the work address", at: t0 + 2) == .startNew("use the work address"))
+        let r2 = c.heard("use the work address", at: t0 + 2)
+        #expect(r2 == .startNew("use the work address"))
     }
 
     /// The user speaks while the first message waits to be read; it times out and the task couldn't start.
@@ -188,20 +188,13 @@ struct AnsweringNoTests {
 struct SubtaskTests {
     let t0 = Date(timeIntervalSince1970: 1_000_000)
 
-    @Test func aRunningSubtaskIgnoresHisClicksAndIsNeverStuck() {
+    @Test func aRunningSubtaskIsNeverStuckAndEscEscStillStopsIt() {
         var c = Conductor()
         _ = c.heard("write up the meeting notes", at: t0)
         c.subtaskRunning = true
-        _ = c.physicalMouse(.down(.zero))
-        let click = c.physicalMouse(.up(.zero))
-        #expect(!click)
         c.checkStall(pointer: .zero, at: t0 + 600)
         #expect(c.replies.current == nil)
-        #expect(c.escapeTwice(listening: false) == .stop)
-
-        c.subtaskRunning = false
-        _ = c.physicalMouse(.down(.zero))
-        let after = c.physicalMouse(.up(.zero))
-        #expect(after)
+        let r4 = c.escapeTwice(listening: false)
+        #expect(r4 == .stop)
     }
 }

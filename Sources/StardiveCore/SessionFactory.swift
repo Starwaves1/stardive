@@ -4,6 +4,8 @@ public struct SessionOptions: Sendable {
     public var fakeFixture: String?
     public var actionLog: String?
     public var model = "sonnet"
+    /// Opus Fast: claude's `fastMode` setting.
+    public var fastMode = false
     /// The session belongs to a hands-free call.
     public var call = false
     /// Whose index goes in the system prompt; nil leaves memory out.
@@ -30,7 +32,8 @@ extension StardiveSettings {
     /// The parts of Settings a new claude session takes: model, scripts, memory.
     public func sessionOptions(_ base: SessionOptions) -> SessionOptions {
         var options = base
-        options.model = model.rawValue
+        options.model = model.cliModel
+        options.fastMode = model.isFastMode
         options.scripts = scripts
         options.memory = memory ? (base.memory ?? MemoryStore()) : nil
         return options
@@ -68,7 +71,7 @@ public enum SessionFactory {
 
         let runFiles = RunFiles()
         let (arguments, files) = try runFiles.externalize(
-            ClaudeCommand.arguments(mcpExecutable: me, mcpArguments: mcpArgs, model: options.model, call: options.call,
+            ClaudeCommand.arguments(mcpExecutable: me, mcpArguments: mcpArgs, model: options.model, fastMode: options.fastMode, call: options.call,
                                               memoryIndex: options.memory.flatMap { store in (try? store.prepare()).map { store.index() } },
                                               scripts: scripts, socket: options.overlay,
                                               connectors: options.connectors, hiddenConnectors: options.hiddenConnectors,

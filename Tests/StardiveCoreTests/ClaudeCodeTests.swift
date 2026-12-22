@@ -41,6 +41,29 @@ struct ClaudeCodeTests {
         #expect(ClaudeCodeTask.environment(from: ["HOME": "/Users/g"])["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == nil)
     }
 
+    @Test func fastModeIsASettingOnOpus() throws {
+        func settings(_ args: [String]) throws -> JSONValue {
+            try JSONDecoder().decode(JSONValue.self, from: Data(args[args.firstIndex(of: "--settings")! + 1].utf8))
+        }
+        let fastBare = ClaudeCommand.arguments(mcpExecutable: "/x", mcpArguments: [], model: "opus", fastMode: true, scripts: false)
+        #expect(fastBare[fastBare.firstIndex(of: "--model")! + 1] == "opus")
+        #expect(try settings(fastBare) == .object(["fastMode": .bool(true)]))
+
+        let fastScripts = ClaudeCommand.arguments(mcpExecutable: "/x", mcpArguments: [], model: "opus", fastMode: true, scripts: true, socket: "/tmp/s.sock")
+        var withoutFast = try settings(fastScripts).object ?? [:]
+        #expect(withoutFast.removeValue(forKey: "fastMode") == .bool(true))
+        #expect(JSONValue.object(withoutFast) == ClaudeCommand.scriptSettings(socket: "/tmp/s.sock"))
+
+        for scripts in [false, true] {
+            let normal = ClaudeCommand.arguments(mcpExecutable: "/x", mcpArguments: [], model: "opus", scripts: scripts)
+            #expect(!normal[normal.firstIndex(of: "--settings")! + 1].contains("fastMode"))
+        }
+
+        #expect(!ClaudeCodeTask.arguments(model: "opus").contains("--settings"))
+        let subtask = ClaudeCodeTask.arguments(model: "opus", fastMode: true)
+        #expect(try settings(subtask) == .object(["fastMode": .bool(true)]))
+    }
+
     @Test func itWorksInHisWorkspaceUnlessHeNamesAnotherFolder() {
         let home = FileManager.default.homeDirectoryForCurrentUser
         #expect(ClaudeCodeTask.directory(nil, heard: []).path.hasSuffix("/Documents"))

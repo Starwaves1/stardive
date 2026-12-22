@@ -15,45 +15,60 @@ final class CallListener {
 
     private let recognizer = SFSpeechRecognizer(locale: Locale.current) ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private let feed = RequestBox()
-    private var engine: AVAudioEngine?
+    private var lease: MicEngine.Lease?
     private var task: SFSpeechRecognitionTask?
     private var segmenter = UtteranceSegmenter()
     private var ticker: Timer?
     private var requestStarted = Date()
+    /// The current recognition request; late results from earlier ones are dropped.
     private var token = 0
+    /// Each start and stop advances it, so a mic open that lands after a stop or a newer start closes at once.
+    private var generation: UInt64 = 0
 
-    var isListening: Bool { engine != nil }
+    var isListening: Bool { lease != nil }
 
-    func start(silence: TimeInterval) throws {
-        stop()
+    /// Throws when on-device recognition can't run, before anything touches the mic.
+    func preflight() throws {
         guard SFSpeechRecognizer.authorizationStatus() == .authorized,
               AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         else { throw SpeechCapture.Failure.notAuthorized }
         guard let recognizer, recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else { throw SpeechCapture.Failure.unavailable }
+    }
+
+    /// Opens the mic off the main thread and starts listening. Throws `CancellationError` when `stop()` or another
+    /// `start` came first; the mic it opened is closed again.
+    func start(silence: TimeInterval) async throws {
+        stop()
+        try preflight()
+        let mine = generation
         segmenter = UtteranceSegmenter(silence: silence)
-        let engine = AVAudioEngine()
-        let input = engine.inputNode
-        input.installTap(onBus: 0, bufferSize: 1024, format: input.outputFormat(forBus: 0), block: feed.tap)
-        engine.prepare()
-        try engine.start()
-        self.engine = engine
-        configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.onTrouble("the microphone changed") }
+        let lease: MicEngine.Lease
+        do {
+            lease = try await MicEngine.open(tap: feed.tap)
+        } catch {
+            throw mine == generation ? error : CancellationError()
         }
+        guard mine == generation else {
+            MicEngine.close(lease)
+            throw CancellationError()
+        }
+        self.lease = lease
+        configObserver = lease.onConfigurationChange { [weak self] in self?.onTrouble("the microphone changed") }
         newRequest()
         ticker = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
     }
 
+    /// Returns at once; the mic closes off the main thread.
     func stop() {
+        generation &+= 1
         if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
         configObserver = nil
         ticker?.invalidate()
         ticker = nil
-        engine?.inputNode.removeTap(onBus: 0)
-        engine?.stop()
-        engine = nil
+        if let lease { MicEngine.close(lease) }
+        lease = nil
         task?.cancel()
         task = nil
         feed.request = nil
@@ -63,6 +78,7 @@ final class CallListener {
 
     /// Drops what the user's saying now (it was acted on as a stop) and listens afresh.
     func discardUtterance() {
+        guard lease != nil else { return }
         segmenter.reset()
         newRequest()
     }
@@ -128,7 +144,7 @@ final class RequestBox: @unchecked Sendable {
         set { lock.withLock { _request = newValue } }
     }
 
-    nonisolated var tap: AVAudioNodeTapBlock {
+    nonisolated var tap: @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void {
         { [weak self] buffer, _ in self?.request?.append(buffer) }
     }
 }

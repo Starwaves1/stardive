@@ -33,6 +33,58 @@ public enum DirtyCells {
         }
         return out
     }
+
+    /// The cell holding `point`, given in a coordinate space of size `source`; nil outside it.
+    public static func cell(at point: CGPoint, source: CGSize) -> Int? {
+        guard source.width > 0, source.height > 0 else { return nil }
+        let x = Int((point.x * CGFloat(columns) / source.width).rounded(.down))
+        let y = Int((point.y * CGFloat(rows) / source.height).rounded(.down))
+        guard (0..<columns).contains(x), (0..<rows).contains(y) else { return nil }
+        return y * columns + x
+    }
+
+    /// Whether two cells are within `radius` cells of each other on both axes.
+    public static func near(_ a: Int, _ b: Int, radius: Int) -> Bool {
+        abs(a % columns - b % columns) <= radius && abs(a / columns - b / columns) <= radius
+    }
+}
+
+/// Whether a background input visibly landed: a cell in `focus` that wasn't animating before it changed. A click must
+/// change a cell within `radius` of its own, or `spread` cells or more anywhere in the window, so one distant caret blink
+/// (when the animation history was too cold to know it) never passes for a click landing.
+public struct BackgroundProbe: Sendable, Equatable {
+    public static let radius = 2
+    public static let spread = 3
+
+    private let animated: Set<Int>
+    private let focus: Set<Int>?
+    private let target: Int?
+    private var fresh = Set<Int>()
+    private var unknown = false
+
+    /// `before`: the dirty cells of each idle frame before the input. `target`: the clicked cell; nil for a scroll,
+    /// where any fresh cell counts.
+    public init(before: [Set<Int>] = [], focus: Set<Int>? = nil, target: Int? = nil) {
+        var counts: [Int: Int] = [:]
+        for frame in before { for cell in frame { counts[cell, default: 0] += 1 } }
+        animated = Set(counts.filter { $0.value >= Settler.animatedAfter }.keys)
+        self.focus = focus
+        self.target = target
+    }
+
+    /// A frame with unknown extent: everything may have changed.
+    public mutating func changed() { unknown = true }
+
+    public mutating func frame(_ cells: Set<Int>) {
+        let relevant = focus.map { cells.intersection($0) } ?? cells
+        fresh.formUnion(relevant.subtracting(animated))
+    }
+
+    public var landed: Bool {
+        if unknown { return true }
+        guard let target else { return !fresh.isEmpty }
+        return fresh.count >= Self.spread || fresh.contains { DirtyCells.near($0, target, radius: Self.radius) }
+    }
 }
 
 /// When the screen has settled after an action: no new change for `quiet`, at least `minimum` after the action,
@@ -59,6 +111,8 @@ public struct Settler: Sendable, Equatable {
     }
 
     private var lastChange = 0.0
+    /// Something other than animation changed since the action.
+    public private(set) var sawChange = false
     private let animated: Set<Int>
     private let focus: Set<Int>?
     private var ignored = Set<Int>()
@@ -73,6 +127,7 @@ public struct Settler: Sendable, Equatable {
 
     /// A frame with unknown extent: everything may have changed.
     public mutating func changed(at t: Double) {
+        sawChange = true
         lastChange = max(lastChange, t)
     }
 
@@ -120,6 +175,11 @@ public struct AnimationHistory: Sendable {
     public mutating func record(_ cells: Set<Int>?, at now: Date) {
         frames.append((now, cells))
         frames.removeAll { now.timeIntervalSince($0.at) > Self.window }
+    }
+
+    /// The idle frames before now, left in place for the action that follows.
+    public func recent(at now: Date) -> [Set<Int>] {
+        frames.filter { now.timeIntervalSince($0.at) <= Self.window }.compactMap(\.cells)
     }
 
     /// The idle frames before this action, then a clean slate.

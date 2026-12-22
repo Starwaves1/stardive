@@ -162,7 +162,14 @@ public enum ClaudeCommand {
         return text
     }
 
-    public static func arguments(mcpExecutable: String, mcpArguments: [String], model: String = "sonnet", call: Bool = false,
+    /// The `--settings` JSON: the script sandbox when scripts are on, plus fast mode when asked.
+    static func settings(scripts: Bool, socket: String, fastMode: Bool) -> JSONValue {
+        var settings = scripts ? scriptSettings(socket: socket).object ?? [:] : [:]
+        if fastMode { settings["fastMode"] = .bool(true) }
+        return .object(settings)
+    }
+
+    public static func arguments(mcpExecutable: String, mcpArguments: [String], model: String = "sonnet", fastMode: Bool = false, call: Bool = false,
                                  memoryIndex: String? = nil, scripts: Bool = true, socket: String = OverlaySocket.defaultPath,
                                  connectors: [Connector] = [], hiddenConnectors: [Connector] = [], catalog: String? = nil,
                                  servers: [String: JSONValue] = [:], resume: String? = nil) -> [String] {
@@ -189,7 +196,7 @@ public enum ClaudeCommand {
             "--mcp-config", String(decoding: mcpConfig.lineData.dropLast(), as: UTF8.self),
             "--tools", scripts ? "Bash" : "",
             "--allowedTools", (["mcp__stardive"] + (scripts ? ["Bash"] : []) + connectors.map(\.toolPrefix)).joined(separator: ","),
-            "--settings", String(decoding: (scripts ? scriptSettings(socket: socket) : JSONValue.object([:])).lineData.dropLast(), as: UTF8.self),
+            "--settings", String(decoding: settings(scripts: scripts, socket: socket, fastMode: fastMode).lineData.dropLast(), as: UTF8.self),
             "--permission-mode", "dontAsk",
             "--permission-prompts", "none",
             "--setting-sources", "project",

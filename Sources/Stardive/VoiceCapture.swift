@@ -186,27 +186,37 @@ final class PillView: NSView {
     }
 }
 
-/// Stardive has no Edit menu, so Command-V (how Wispr pastes) is handled here.
+/// Stardive has no Edit menu, so Command-V (how Wispr pastes) is handled here, and only that fills the field.
 /// No text input context and a clear caret: macOS hangs its caret-side indicators (input source, dictation) on the
-/// focused field's input context, and a round system icon showed at this caret once Stardive took focus. Typed keys
-/// (should Wispr type rather than paste) are inserted directly.
+/// focused field's input context, and a round system icon showed at this caret once Stardive took focus.
+/// Other keys never edit it: after key-up the concealed field can still be focused, and what the user types then, or what
+/// Claude types (events tagged `stardiveEventTag`), must not pass for Wispr's transcript.
 final class PasteField: NSTextView {
     var onChange: (String) -> Void = { _ in }
 
     override var inputContext: NSTextInputContext? { nil }
 
     override func keyDown(with event: NSEvent) {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard flags.isDisjoint(with: [.command, .control]), let typed = event.characters, !typed.isEmpty,
-              typed.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { return super.keyDown(with: event) }
-        insertText(typed, replacementRange: NSRange(location: NSNotFound, length: 0))
+        guard !Self.fromStardive(event), event.keyCode == Self.escapeKey else { return }
+        super.keyDown(with: event)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-              event.charactersIgnoringModifiers == "v" else { return super.performKeyEquivalent(with: event) }
+        if Self.fromStardive(event) { return true }
+        // Wispr's ⌘V for an earlier hold often lands while Right ⌥ is down for the next one, or with Caps Lock on: only
+        // Command matters (and no Control).
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard event.keyCode == Self.vKey || event.charactersIgnoringModifiers?.lowercased() == "v",
+              flags.contains(.command), !flags.contains(.control) else { return super.performKeyEquivalent(with: event) }
         paste(nil)
         return true
+    }
+
+    private static let escapeKey: UInt16 = 53
+    private static let vKey: UInt16 = 9
+
+    private static func fromStardive(_ event: NSEvent) -> Bool {
+        isStardiveEvent(userData: event.cgEvent?.getIntegerValueField(.eventSourceUserData))
     }
 
     override func didChangeText() {

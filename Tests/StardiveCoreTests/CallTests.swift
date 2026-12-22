@@ -165,6 +165,9 @@ struct CallRoutingTests {
         #expect(status == .paused)
         #expect(status.otherCall(true) == nil)
         #expect(status.otherCall(false) == .resume)
+        #expect(status == .connecting)
+        let connected = status.connected()
+        #expect(connected)
         #expect(status == .listening(partial: ""))
         var off = CallStatus.off
         #expect(off.otherCall(true) == nil)
@@ -309,7 +312,7 @@ struct DictationAndWakeWordTests {
         #expect(s.update(otherCall: true, dictating: true) == nil)
         #expect(s == .paused)
         #expect(s.update(otherCall: false, dictating: false) == .resume)
-        #expect(s == .listening(partial: ""))
+        #expect(s == .connecting)
     }
 
     @Test func wisprOrMacDictationOnTheMicCountsAsDictating() {
@@ -365,5 +368,81 @@ struct CallRobustnessTests {
         #expect(CallStatus.reconnecting.pausedText == "Reconnecting…")
         var s = CallStatus.reconnecting
         #expect(s.update(otherCall: false, dictating: false) == nil)
+    }
+}
+
+/// Opening the mic can take seconds (a headset switching profile), so the call connects first and listens once it opens.
+struct CallConnectingTests {
+    @Test func theCallConnectsBeforeItListens() {
+        var s = CallStatus.connecting
+        #expect(s.pausedText == "Connecting…")
+        #expect(s.isActive)
+        #expect(!CallStatus.off.isActive)
+        let change = s.update(otherCall: false, dictating: false)
+        #expect(change == nil)
+        let opened = s.connected()
+        #expect(opened)
+        #expect(s == .listening(partial: ""))
+        var reconnecting = CallStatus.reconnecting
+        let reopened = reconnecting.connected()
+        #expect(reopened)
+        #expect(reconnecting == .listening(partial: ""))
+    }
+
+    @Test func aHoldCantStartWhileTheCallConnects() {
+        var c = Conductor()
+        c.startCall()
+        #expect(c.onCall)
+        #expect(CallStatus.connecting.isActive)
+    }
+
+    @Test func anOpenThatLandsAfterTheCallEndedOrPausedIsDropped() {
+        var ended = CallStatus.off
+        let afterEnd = ended.connected()
+        #expect(!afterEnd)
+        #expect(ended == .off)
+        var paused = CallStatus.paused
+        let afterPause = paused.connected()
+        #expect(!afterPause)
+        #expect(paused == .paused)
+        var listening = CallStatus.listening(partial: "hi")
+        let twice = listening.connected()
+        #expect(!twice)
+        #expect(listening == .listening(partial: "hi"))
+    }
+
+    @Test func anotherCallWhileConnectingOrReconnectingPauses() {
+        var s = CallStatus.connecting
+        let otherCall = s.update(otherCall: true, dictating: false)
+        #expect(otherCall == .pause)
+        #expect(s == .paused)
+        var r = CallStatus.reconnecting
+        let dictation = r.update(otherCall: false, dictating: true)
+        #expect(dictation == .pause)
+        #expect(r == .dictating)
+    }
+
+    @Test func endingTheCallWhileConnectingInvalidatesTheOpen() {
+        var c = Conductor()
+        var attempts = CallAttempts()
+        c.startCall()
+        let open = attempts.begin()
+        #expect(attempts.isCurrent(open))
+        _ = c.endCall()
+        attempts.invalidate()
+        #expect(!c.onCall)
+        #expect(!attempts.isCurrent(open))
+    }
+
+    @Test func aReconnectSupersedesAnOpenStillInFlight() {
+        var attempts = CallAttempts()
+        let first = attempts.begin()
+        let waiting = attempts.begin()
+        let second = attempts.begin()
+        #expect(!attempts.isCurrent(first))
+        #expect(!attempts.isCurrent(waiting))
+        #expect(attempts.isCurrent(second))
+        attempts.invalidate()
+        #expect(!attempts.isCurrent(second))
     }
 }

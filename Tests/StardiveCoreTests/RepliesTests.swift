@@ -7,10 +7,10 @@ struct RepliesTests {
     let t0 = Date(timeIntervalSince1970: 1_000_000)
     let pointer = CGPoint(x: 300, y: 200)
 
-    @Test func readingTimeIsAQuarterSecondPerWordWithAThreeSecondFloor() {
-        #expect(Replies.readingTime("") == 3)
-        #expect(Replies.readingTime("Opening Safari now") == 3)
-        #expect(Replies.readingTime(Array(repeating: "word", count: 20).joined(separator: " ")) == 5)
+    @Test func readingTimeIsAQuarterSecondPerWordWithAFiveSecondFloor() {
+        #expect(Replies.readingTime("") == 5)
+        #expect(Replies.readingTime("Call ended.") == 5)
+        #expect(Replies.readingTime(Array(repeating: "word", count: 40).joined(separator: " ")) == 10)
     }
 
     /// Stardive's own errors and notices are read and gone: never held like a question or a final reply.
@@ -95,6 +95,8 @@ struct RepliesTests {
     @Test func onlyThisAppsReplyAndListeningWindowsAreLeftOutOfScreenshots() {
         #expect(Replies.isHiddenFromClaude(title: "Stardive Replies", ownerPID: 42, stardivePID: 42))
         #expect(Replies.isHiddenFromClaude(title: "Stardive Listening", ownerPID: 42, stardivePID: 42))
+        #expect(Replies.isHiddenFromClaude(title: Replies.cursorTitle, ownerPID: 42, stardivePID: 42))
+        #expect(!Replies.isHiddenFromClaude(title: Replies.cursorTitle, ownerPID: 7, stardivePID: 42))
         #expect(!Replies.isHiddenFromClaude(title: "Stardive Drawings", ownerPID: 42, stardivePID: 42))
         #expect(!Replies.isHiddenFromClaude(title: "Stardive Replies", ownerPID: 7, stardivePID: 42))
         #expect(!Replies.isHiddenFromClaude(title: "Stardive Replies", ownerPID: nil, stardivePID: nil))

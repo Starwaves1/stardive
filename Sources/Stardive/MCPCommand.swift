@@ -1,4 +1,3 @@
-import CoreGraphics
 import Darwin
 import StardiveCore
 import Foundation
@@ -26,9 +25,7 @@ enum MCPCommand {
             exit(1)
         }
         let overlay = SocketOverlay(path: value(args, "--overlay") ?? OverlaySocket.defaultPath)
-        let live = fake == nil
-        let talkKeyHeld: @Sendable () -> Bool = { live && CGEventSource.flagsState(.hidSystemState).rawValue & 0x40 != 0 }
-        await MCPServer(tools: StardiveTools(desktop: desktop, overlay: overlay, talkKeyHeld: talkKeyHeld,
+        await MCPServer(tools: StardiveTools(desktop: desktop, overlay: overlay,
                                                     memory: args.contains("--no-memory") ? nil : MemoryStore(),
                                                     subtaskOverlay: SocketOverlay(path: value(args, "--overlay") ?? OverlaySocket.defaultPath, timeout: 3600),
                                                     onCall: args.contains("--call"),

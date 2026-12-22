@@ -7,21 +7,25 @@ actor RecordingDesktop: Desktop {
     enum Action: Equatable {
         case click(CGPoint, MouseButton, Int), type(String), key(KeyCombo), scroll(CGPoint, Int, Int)
         case drag(CGPoint, CGPoint), openApp(String), openURL(URL)
+        case press(CGPoint), backgroundClick(CGPoint, String, count: Int = 1), backgroundScroll(CGPoint, Int, Int, String)
+        case backgroundType(String, pid: Int32), backgroundKey(KeyCombo, pid: Int32)
+        case menuShortcut(KeyCombo, pid: Int32), lendFocus(KeyCombo, pid: Int32, window: UInt32? = nil)
+        case lendType(String, pid: Int32, window: UInt32? = nil)
     }
     var actions: [Action] = []
     var screens = [DisplayInfo(id: 1, name: "Built-in Retina Display", frame: CGRect(x: 0, y: 0, width: 1440, height: 900), isMain: true)]
-    var front: UInt32 = 1
+    var frontDisplay: UInt32 = 1
     var windowList: [WindowInfo] = []
     var changes: [String] = []
     var shots: [UInt32] = []
     var frame: FrameSignature?
     func show(_ frame: FrameSignature?) { self.frame = frame }
 
-    func set(displays: [DisplayInfo], front: UInt32) { (screens, self.front) = (displays, front) }
+    func set(displays: [DisplayInfo], front: UInt32) { (screens, frontDisplay) = (displays, front) }
     func set(windows: [WindowInfo]) { windowList = windows }
 
     func displays() -> [DisplayInfo] { screens }
-    func defaultDisplay() -> DisplayInfo { screens.first { $0.id == front }! }
+    func defaultDisplay() -> DisplayInfo { screens.first { $0.id == frontDisplay }! }
     func geometry(display: UInt32) -> ScreenGeometry { ScreenGeometry(display: screens.first { $0.id == display }!.frame) }
     func screenshot(display: UInt32) -> Screenshot {
         shots.append(display)
@@ -30,7 +34,17 @@ actor RecordingDesktop: Desktop {
     func windows(app: String?) -> [WindowInfo] { windowList.filter { app == nil || $0.app == app } }
     var settling: Settler.Outcome = .settled(after: 0.12, ignored: 0)
     func settles(_ outcome: Settler.Outcome) { settling = outcome }
-    func settle(display: UInt32) -> Settler.Outcome { settling }
+    var settleCount = 0
+    func settle(display: UInt32) -> Settler.Outcome {
+        settleCount += 1
+        return settling
+    }
+    /// The part of the display each settle watched: nil for the frontmost window.
+    var settleFocus: [CGRect?] = []
+    func settle(display: UInt32, focus: CGRect?) -> Settler.Outcome {
+        settleFocus.append(focus)
+        return settle(display: display)
+    }
 
     func change(window app: String, title: String?, _ change: WindowChange) throws -> WindowInfo {
         guard var window = windowList.first(where: { $0.app == app && (title == nil || $0.title == title) }) else {
@@ -48,12 +62,105 @@ actor RecordingDesktop: Desktop {
         return window
     }
     func click(at point: CGPoint, button: MouseButton, count: Int) { actions.append(.click(point, button, count)) }
-    func type(_ text: String) { actions.append(.type(text)) }
+    /// Runs after each `type`, as the user's hand or voice might arrive while Claude types.
+    var afterType: (@Sendable (Int) async -> Void)?
+    func onType(_ hook: @escaping @Sendable (Int) async -> Void) { afterType = hook }
+    func type(_ text: String) async {
+        actions.append(.type(text))
+        await typed()
+    }
+    private func typed() async {
+        let typed = actions.filter {
+            switch $0 {
+            case .type, .backgroundType, .lendType: true
+            default: false
+            }
+        }.count
+        await afterType?(typed)
+    }
     func key(_ combo: KeyCombo) { actions.append(.key(combo)) }
     func scroll(at point: CGPoint, dx: Int, dy: Int) { actions.append(.scroll(point, dx, dy)) }
     func drag(from start: CGPoint, to end: CGPoint) { actions.append(.drag(start, end)) }
     func openApp(_ name: String) { actions.append(.openApp(name)) }
     func openURL(_ url: URL) { actions.append(.openURL(url)) }
+
+    /// The quiet routes: by default nothing to press and no app under the point, so every input borrows the pointer.
+    var pressesAX = false
+    var appUnder: TargetApp?
+    var background: BackgroundOutcome = .skipped
+    func quiet(press: Bool = false, app: TargetApp? = nil, background: BackgroundOutcome = .skipped) {
+        (pressesAX, appUnder, self.background) = (press, app, background)
+    }
+    func press(at point: CGPoint) -> Bool {
+        if pressesAX { actions.append(.press(point)) }
+        return pressesAX
+    }
+    func app(at point: CGPoint) -> TargetApp? { appUnder }
+    func backgroundClick(at point: CGPoint, count: Int, in app: TargetApp, display: UInt32, probe: Duration) -> BackgroundOutcome {
+        actions.append(.backgroundClick(point, app.key, count: count))
+        return background
+    }
+    func backgroundScroll(at point: CGPoint, dx: Int, dy: Int, in app: TargetApp, display: UInt32, probe: Duration) -> BackgroundOutcome {
+        actions.append(.backgroundScroll(point, dx, dy, app.key))
+        return background
+    }
+
+    /// Keyboard focus and the windows Claude can aim at: by default the user's app (pid 99) is frontmost.
+    var front: Int32? = 99
+    func focus(_ pid: Int32?) { front = pid }
+    func frontmostPID() -> Int32? { front }
+    /// Windows by app name, for open_app and move_window.
+    var appWindows: [String: TargetApp] = [:]
+    func set(appWindow: TargetApp, named name: String) { appWindows[name] = appWindow }
+    func window(ofApp app: String, title: String?) -> TargetApp? { appWindows[app] }
+    /// The browser window open_url finds, if any.
+    var browserWindow: TargetApp?
+    func set(browserWindow: TargetApp?) { self.browserWindow = browserWindow }
+    func window(forURL url: URL) -> TargetApp? { browserWindow }
+    /// Each app's key window, by pid; unknown when absent.
+    var keyWindows: [Int32: UInt32] = [:]
+    func set(keyWindow: UInt32, of pid: Int32) { keyWindows[pid] = keyWindow }
+    func focusedWindow(of pid: Int32) -> UInt32? { keyWindows[pid] }
+    /// Each app's focused field, by pid, when Accessibility can read it. Typing lands in it unless its app drops posted
+    /// typing.
+    var fields: [Int32: String] = [:]
+    var dropsPostedTyping: Set<Int32> = []
+    func set(field: String?, of pid: Int32, dropsPostedTyping drops: Bool = false) {
+        fields[pid] = field
+        if drops { dropsPostedTyping.insert(pid) } else { dropsPostedTyping.remove(pid) }
+    }
+    func focusedValue(of pid: Int32) -> String? { fields[pid] }
+    /// How a window looks now, by its number; `.some(nil)`: its app quit.
+    var live: [UInt32: TargetApp?] = [:]
+    func set(window: UInt32, now: TargetApp?) { live[window] = .some(now) }
+    func refresh(_ window: TargetApp) -> TargetApp? { live[window.window] ?? window }
+    /// ⌘-shortcuts the target app's menus have.
+    var menu: [KeyCombo] = []
+    func set(menu: [KeyCombo]) { self.menu = menu }
+    func backgroundType(_ text: String, to pid: Int32) async -> Bool {
+        actions.append(.backgroundType(text, pid: pid))
+        if !dropsPostedTyping.contains(pid) { fields[pid]? += text }
+        await typed()
+        return true
+    }
+    func backgroundKey(_ combo: KeyCombo, to pid: Int32) -> Bool {
+        actions.append(.backgroundKey(combo, pid: pid))
+        return true
+    }
+    func pressMenuShortcut(_ combo: KeyCombo, in pid: Int32) -> Bool {
+        guard menu.contains(combo) else { return false }
+        actions.append(.menuShortcut(combo, pid: pid))
+        return true
+    }
+    func lendFocus(to pid: Int32, window: UInt32?, for input: LentInput) async {
+        switch input {
+        case .key(let combo): actions.append(.lendFocus(combo, pid: pid, window: window))
+        case .type(let text):
+            actions.append(.lendType(text, pid: pid, window: window))
+            fields[pid]? += text
+            await typed()
+        }
+    }
 }
 
 final class LogSink: @unchecked Sendable {
@@ -84,8 +191,9 @@ struct StardiveToolsTests {
 
     @Test func typedTextNeverReachesTheLog() async {
         _ = await tools.call("type", ["text": "hunter2 secret"])
-        #expect(await desktop.actions == [.type("hunter2 secret")])
+        #expect(await desktop.actions == [.type("hunter2 secr"), .type("et")])
         #expect(!sink.lines.joined().contains("hunter2"))
+        #expect(!sink.lines.joined().contains("secr"))
         #expect(sink.lines.contains("typed 14 characters, settled in 120 ms"))
     }
 
