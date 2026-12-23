@@ -29,10 +29,39 @@ public struct KeyCombo: Sendable, Equatable {
         flags == .maskCommand && [Self.keyCodes["t"], Self.keyCodes["l"]].contains(keyCode)
     }
 
-    /// ⌘N, ⌘T, ⌘W, ⌘O, ⌘` or ⌘, (⇧ and ⌥ versions too): another window of the app usually takes focus a moment later.
-    var changesWindow: Bool {
+    /// ⌘N, ⌘T, ⌘W, ⌘O, ⌘` or ⌘, (⇧ and ⌥ versions too): another window of the app usually takes focus a moment later, and
+    /// the app may come forward with it.
+    public var changesWindow: Bool {
         flags.contains(.maskCommand) && ["n", "t", "w", "o", "`", ","].contains { Self.keyCodes[$0] == keyCode }
     }
+
+    /// Finder's Go to Folder, which brings Finder forward. Elsewhere it is usually Find Previous.
+    public static let goToFolder = KeyCombo(keyCode: keyCodes["g"]!, flags: [.maskCommand, .maskShift])
+
+    /// One key going down or up, with the modifiers held once it has.
+    public struct Stroke: Sendable, Equatable {
+        public let keyCode: CGKeyCode
+        public let isDown: Bool
+        public let flags: CGEventFlags
+        public let isModifier: Bool
+    }
+
+    /// The combo as fingers press it: each modifier down, the key down and up, the modifiers up in reverse.
+    public var strokes: [Stroke] {
+        var held: CGEventFlags = []
+        var down: [Stroke] = [], up: [Stroke] = []
+        for (flag, code) in Self.modifierKeys where flags.contains(flag) {
+            up.insert(Stroke(keyCode: code, isDown: false, flags: held, isModifier: true), at: 0)
+            held.insert(flag)
+            down.append(Stroke(keyCode: code, isDown: true, flags: held, isModifier: true))
+        }
+        return down + [true, false].map { Stroke(keyCode: keyCode, isDown: $0, flags: flags, isModifier: false) } + up
+    }
+
+    /// Left-hand keys: the right ⌥, ⌘ and ⌃ can be the user's talk key.
+    private static let modifierKeys: [(CGEventFlags, CGKeyCode)] = [
+        (.maskSecondaryFn, 63), (.maskControl, 59), (.maskAlternate, 58), (.maskShift, 56), (.maskCommand, 55),
+    ]
 
     /// Return or the keypad's enter: may navigate or open something, which makes some apps come forward by themselves.
     public var isReturn: Bool { [36, 76].contains(keyCode) }

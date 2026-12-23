@@ -10,7 +10,9 @@ public enum InputRoute: String, Sendable, Equatable {
     /// Posted to the app's process alone: the user's pointer and keyboard focus stay put.
     case background = "bg"
     /// Posted to the app's process alone, and nothing visibly changed: it may have landed (a slow action, a copy) or not.
-    case unverified = "bg, unverified — no visible change; check the screenshot and click again if needed"
+    case unverified = "bg, unverified — no visible change; check the screenshot and click again with foreground: true if nothing happened"
+    /// A scroll posted to the app's process alone that moved nothing: most often there is no further to go.
+    case unverifiedScroll = "bg, nothing moved — it may already be at the end; if not, retry with foreground: true"
     /// Typing posted to the app's process alone that neither its field nor its window showed.
     case unverifiedTyping = "bg, unverified — no visible change; check the screenshot and retry with foreground: true if nothing appeared"
     /// The user's pointer (or focus) borrowed for the input and put back.
@@ -21,12 +23,15 @@ public enum InputRoute: String, Sendable, Equatable {
 ///
 /// A left click tries an Accessibility press (single clicks), then a click posted to the window under the point, front
 /// or not; a scroll tries the post. A post the display doesn't answer within `probe` may still have landed, so a click
-/// is never sent twice: it is reported unverified and that app's later clicks borrow the pointer. An unanswered scroll
-/// is harmless to repeat, so the same call borrows the pointer for it. Either way that app goes straight to borrowing for
-/// the rest of the session. Gecko browsers drop every posted click, so theirs skip the post.
+/// is never sent twice: it is reported unverified, and Claude decides whether to retry that one with `foreground`. Its
+/// app's later clicks stay quiet, since a click that changes nothing visible says little about the next. So with scrolls.
+///
+/// Before clicks and keys the window is woken (`Desktop.wake`): it acts as the active app's key window while the user's keyboard
+/// stays where it is. Awake, every app tried takes posted clicks, typing and shortcuts. The rest is for one that won't
+/// wake, or whose other window the user is in himself: Gecko browsers then drop every posted click, so theirs skip the post.
 ///
 /// Keys and typing go to the target window's app alone while it isn't the frontmost app; a ⌘-shortcut there presses its
-/// menu item instead. The target window borrows focus for the moment of the input when its app drops posted events,
+/// menu item instead. Asleep, the target window borrows focus for the moment of the input when its app drops posted events,
 /// has no menu item for the shortcut, or has another window focused (the user's, when it is the same app as the user's), and for a field
 /// a shortcut just opened there (`OpenedField`).
 ///
@@ -35,8 +40,6 @@ public final class QuietInput: @unchecked Sendable {
     public static let probe: Duration = .milliseconds(250)
 
     private let lock = NSLock()
-    private var ignoresClicks: Set<String> = []
-    private var ignoresScrolls: Set<String> = []
     /// Apps that showed no sign of typing posted to them, and apps that did.
     private var ignoresKeys: Set<String> = []
     private var takesKeys: Set<String> = []
@@ -55,12 +58,11 @@ public final class QuietInput: @unchecked Sendable {
 
         init?(_ combo: KeyCombo, in app: TargetApp) {
             if app.isGecko, combo == Self.openLocation { self = .addressBar }
-            else if app.bundleID == "com.apple.finder", combo == Self.goTo { self = .goToFolder }
+            else if app.bundleID == "com.apple.finder", combo == .goToFolder { self = .goToFolder }
             else { return nil }
         }
 
         static let openLocation = KeyCombo(keyCode: KeyCombo.keyCodes["l"]!, flags: .maskCommand)
-        private static let goTo = KeyCombo(keyCode: KeyCombo.keyCodes["g"]!, flags: [.maskCommand, .maskShift])
     }
 
     public init() {}
@@ -108,6 +110,8 @@ public final class QuietInput: @unchecked Sendable {
         case front
         /// The target's app isn't frontmost and the target is its key window: posted to that app alone.
         case background(TargetWindow)
+        /// The target's app isn't frontmost, but its window is awake: posted to that app alone, and it takes everything.
+        case awake(TargetWindow)
         /// Another window of the target's app has its focus (the user's own, when the app is frontmost): only lending the
         /// target window focus for the moment of the input reaches it.
         case otherWindow(TargetWindow)
@@ -115,30 +119,30 @@ public final class QuietInput: @unchecked Sendable {
 
     func keyAim(_ desktop: any Desktop) async -> KeyAim {
         guard let target = await liveTarget(desktop) else { return .front }
+        let inFront = await desktop.frontmostPID() == target.pid
+        if !inFront, await desktop.wake(target.app) { return .awake(target) }
         let focused = await desktop.focusedWindow(of: target.pid)
         let elsewhere = focused.map { $0 != target.windowID } ?? false
         if elsewhere { return .otherWindow(target) }
-        return await desktop.frontmostPID() == target.pid ? .front : .background(target)
+        return inFront ? .front : .background(target)
     }
 
-    /// Whether events posted to `target`'s app alone are known to vanish: its clicks or typing showed no effect.
+    /// Whether keys posted to `target`'s app alone are known to vanish: its typing showed no effect.
     private func dropsPostedKeys(_ target: TargetWindow) -> Bool {
-        let key = target.app.key
-        return lock.withLock { ignoresKeys.contains(key) || ignoresClicks.contains(key) }
+        lock.withLock { ignoresKeys.contains(target.app.key) }
     }
 
     func click(_ desktop: any Desktop, at point: CGPoint, button: MouseButton, count: Int, display: UInt32,
                foreground: Bool = false, log: (String) -> Void) async throws -> InputRoute {
         let app = await desktop.app(at: point)
         if let app { await aim(at: app, desktop) }
-        if button == .left, !foreground {
-            if count == 1, await desktop.press(at: point) { return .ax }
-            if let app, !app.isGecko, !lock.withLock({ ignoresClicks.contains(app.key) }) {
-                switch try await desktop.backgroundClick(at: point, count: count, in: app, display: display, probe: Self.probe) {
+        if !foreground {
+            if button == .left, count == 1, await desktop.press(at: point) { return .ax }
+            if let app, await takesPostedClicks(app, button, desktop) {
+                switch try await desktop.backgroundClick(at: point, button: button, count: count, in: app, display: display, probe: Self.probe) {
                 case .changed: return .background
                 case .unchanged:
-                    lock.withLock { _ = ignoresClicks.insert(app.key) }
-                    log("\(app.key) showed no change after a background click; borrowing the pointer for its clicks this session")
+                    log("\(app.key) showed no change after a background click")
                     return .unverified
                 case .skipped: break
                 }
@@ -147,6 +151,12 @@ public final class QuietInput: @unchecked Sendable {
         try await desktop.click(at: point, button: button, count: count)
         if let app { lock.withLock { _ = heldFocus.insert(app.window) } }
         return .restore
+    }
+
+    /// Awake, a window takes any click. Asleep, only a left one, and none in Gecko.
+    private func takesPostedClicks(_ app: TargetApp, _ button: MouseButton, _ desktop: any Desktop) async -> Bool {
+        if await desktop.wake(app) { return true }
+        return button == .left && !app.isGecko
     }
 
     /// Lends `target` focus for `body`. A Gecko window's first activation ends with the page taking focus from whatever
@@ -161,16 +171,14 @@ public final class QuietInput: @unchecked Sendable {
     }
 
     func scroll(_ desktop: any Desktop, at point: CGPoint, dx: Int, dy: Int, display: UInt32,
-                log: (String) -> Void) async throws -> InputRoute {
+                foreground: Bool = false) async throws -> InputRoute {
         let app = await desktop.app(at: point)
         if let app {
             await aim(at: app, desktop)
-            if !lock.withLock({ ignoresScrolls.contains(app.key) }) {
+            if !foreground, !app.isPhoneMirror {
                 switch try await desktop.backgroundScroll(at: point, dx: dx, dy: dy, in: app, display: display, probe: Self.probe) {
                 case .changed: return .background
-                case .unchanged:
-                    lock.withLock { _ = ignoresScrolls.insert(app.key) }
-                    log("\(app.key) ignored a background scroll; borrowing the pointer for it this session")
+                case .unchanged: return .unverifiedScroll
                 case .skipped: break
                 }
             }
@@ -220,6 +228,9 @@ public final class QuietInput: @unchecked Sendable {
                 try await desktop.type(chunk)
             }
             return Typed(route: nil, count: text.count)
+        case .awake(let target) where !foreground && !dropsPostedKeys(target):
+            leaveAddressBar()
+            return try await typeInBackground(desktop, chunks, to: target, between: between, log: log)
         case .background(let target) where !foreground && field == nil && !dropsPostedKeys(target):
             return try await typeInBackground(desktop, chunks, to: target, between: between, log: log)
         case .background(let target) where !foreground && field == .addressBar && !dropsPostedKeys(target) && text.last?.isNewline == true:
@@ -228,7 +239,7 @@ public final class QuietInput: @unchecked Sendable {
             try await between(text.count - 1)
             _ = try await desktop.backgroundType("\n", to: target.pid)
             return Typed(route: .restore, count: text.count)
-        case .background(let target), .otherWindow(let target):
+        case .background(let target), .awake(let target), .otherWindow(let target):
             try await typeOnLoan(desktop, chunks, into: field, to: target, between: between)
             return Typed(route: .restore, count: text.count)
         }
@@ -395,6 +406,15 @@ public final class QuietInput: @unchecked Sendable {
             return nil
         case .otherWindow(let other):
             target = other
+        case .awake(let other):
+            target = other
+            if foreground { break }
+            // A browser's address bar takes its window's focus from a key, not from its menu item. A key that opens a window
+            // waits for a gap in the user's typing, which a menu press can't.
+            if combo.flags.contains(.maskCommand), !combo.changesWindow, OpenedField(combo, in: target.app) == nil,
+               !(target.app.isBrowser && combo.opensAddressBar),
+               await desktop.pressMenuShortcut(combo, in: target.pid) { return .axMenu }
+            if !dropsPostedKeys(target), try await desktop.backgroundKey(combo, to: target.pid) { return .background }
         case .background(let other):
             target = other
             if foreground { break }

@@ -14,9 +14,22 @@ public struct ServerResolver: Sendable {
     public func definition(for connector: Connector) -> JSONValue? {
         switch connector.kind {
         case .plugin: plugin(connector.plugin ?? "", server: connector.name)
-        case .server: ownServer(connector.name)
+        case .server: ownServer(connector.name) ?? localServer(connector.name)
         case .claudeAI, .claudeCode: nil
         }
+    }
+
+    /// `found` plus the servers Stardive offers itself (Ardia, the user's browser), unless the user's Claude Code already lists them.
+    public func addingLocalServers(to found: ConnectorDiscovery.Found) -> ConnectorDiscovery.Found {
+        guard !found.failed, localServer("ardia") != nil, !found.connectors.contains(where: { $0.name.lowercased() == "ardia" }) else { return found }
+        return .init(connectors: found.connectors + [Connector(name: "ardia", kind: .server)], failed: false)
+    }
+
+    /// Ardia's MCP server, when its CLI is installed. Its own session keeps Stardive's tabs and refs apart from other agents'.
+    func localServer(_ name: String) -> JSONValue? {
+        let cli = home.appending(path: ".local/bin/ardia").path
+        guard name == "ardia", FileManager.default.isExecutableFile(atPath: cli) else { return nil }
+        return .object(["type": "stdio", "command": .string(cli), "args": ["--session", "stardive", "mcp"]])
     }
 
     /// The user's own servers: user scope in ~/.claude.json, then any project's.

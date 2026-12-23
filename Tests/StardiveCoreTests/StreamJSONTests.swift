@@ -93,6 +93,12 @@ struct ClaudeCommandTests {
         #expect(long?.hasSuffix("…") == true)
     }
 
+    @Test func aWebSearchShowsItsQueryAsAStep() {
+        #expect(StepSummary.describe("WebSearch", ["query": "weather boston", "mode": "standard"]) == "searched the web for 'weather boston'")
+        let long = StepSummary.describe("WebSearch", ["query": .string(String(repeating: "x", count: 100))])
+        #expect(long == "searched the web for '" + String(repeating: "x", count: 39) + "…'")
+    }
+
     @Test func usesSubscriptionSafeFlags() {
         let args = ClaudeCommand.arguments(mcpExecutable: "/x/Stardive", mcpArguments: ["mcp"])
         #expect(!args.contains("--bare"))
@@ -102,11 +108,11 @@ struct ClaudeCommandTests {
         let resumed = ClaudeCommand.arguments(mcpExecutable: "/x/Stardive", mcpArguments: ["mcp"], resume: "abc-123")
         #expect(resumed[resumed.firstIndex(of: "--resume")! + 1] == "abc-123")
         #expect(value(args, "--model") == "sonnet")
-        #expect(value(args, "--tools") == "Bash")
-        #expect(value(args, "--allowedTools") == "mcp__stardive,Bash")
+        #expect(value(args, "--tools") == "Bash,WebSearch")
+        #expect(value(args, "--allowedTools") == "mcp__stardive,Bash,WebSearch")
         let fixture = ClaudeCommand.arguments(mcpExecutable: "/x/Stardive", mcpArguments: ["mcp"], scripts: false)
-        #expect(value(fixture, "--tools") == "")
-        #expect(value(fixture, "--allowedTools") == "mcp__stardive")
+        #expect(value(fixture, "--tools") == "WebSearch")
+        #expect(value(fixture, "--allowedTools") == "mcp__stardive,WebSearch")
         #expect(value(args, "--input-format") == "stream-json")
         #expect(value(args, "--output-format") == "stream-json")
         let config = try? JSONDecoder().decode(JSONValue.self, from: Data(value(args, "--mcp-config")!.utf8))

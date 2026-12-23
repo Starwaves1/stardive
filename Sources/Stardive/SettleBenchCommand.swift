@@ -36,15 +36,6 @@ enum SettleBenchCommand {
         print("display \(display.name) (\(Int(display.frame.width))x\(Int(display.frame.height)) pt @\(display.scale)x): \(count) settles in \(wall)")
         print("hit the 1.5 s cap: \(capped)/\(count); median settle \(median.map { "\($0) ms" } ?? "-"); animation cells ignored per settle (median) \(ignored.sorted()[ignored.count / 2])")
         print("cpu \(String(format: "%.1f", cpu * 1000)) ms total, \(String(format: "%.2f", cpu * 1000 / Double(count))) ms per settle")
-        let rects = desktop.changes.observedRects
-        if rects.isEmpty {
-            print("dirty rects: none delivered")
-        } else {
-            let maxX = rects.map(\.maxX).max() ?? 0, maxY = rects.map(\.maxY).max() ?? 0
-            let widths = rects.map(\.width).sorted(), heights = rects.map(\.height).sorted()
-            print("dirty rects (\(rects.count) sampled): extent up to \(Int(maxX))x\(Int(maxY)); median \(widths[widths.count / 2])x\(heights[heights.count / 2]); "
-                  + "within the 64x40 output: \(rects.filter { $0.maxX <= 65 && $0.maxY <= 41 }.count)")
-        }
         exit(0)
     }
 

@@ -101,13 +101,17 @@ most actions, so you can keep working in another window or on another monitor. F
 least intrusive way first:
 
 1. It presses a button, checkbox or menu item through Accessibility.
-2. It sends the click, scroll or typing to Claude's window alone, without bringing that window forward. A ⌘ shortcut
-	runs the matching item in that app's menu bar.
-3. For apps that ignore those, it borrows your pointer or keyboard focus for a moment, then gives it back. It waits
-	briefly for a gap in your typing, and never cuts off a drag of yours. Claude's right-clicks and drags always work
-	this way.
+2. It tells Claude's app that its window is the active one, while macOS keeps sending your keys to the app you are in.
+	Then it sends clicks, typing, shortcuts and scrolls to that window alone. The window doesn't come forward.
+3. For what that can't do, it borrows your pointer or keyboard focus for a moment, then gives it back. It first waits up to
+	10 seconds for a short gap in your typing and mouse use. If there is none, it sends nothing and Claude tries again later.
 
-A background click that shows no change on screen is not repeated, because it may have landed. Claude is told to check.
+These still borrow: drags, scrolling in iPhone Mirroring, file pickers, and working in another window of the app you are
+using. Right-clicks and shortcuts that open a window or tab also wait for a gap, because a menu or a new window can take
+your keyboard.
+
+A background click or scroll that shows no change on screen is not repeated, because it may have landed. Claude is told to
+check, and can ask for a borrowed one.
 `open_app` and `open_url` open things without taking your keyboard focus.
 
 ### Replies and the panel
@@ -157,7 +161,7 @@ Without it, the task runs at standard speed and Stardive tells you.
 | Tools | What they do |
 | --- | --- |
 | `screenshot`, `displays`, `windows` | See a display (by default the one with Claude's window, else the front window), list displays, list windows. |
-| `click`, `type`, `key`, `scroll`, `drag` | Mouse and keyboard, in screenshot pixels on the last display seen. |
+| `click`, `type`, `key`, `scroll`, `drag` | Mouse and keyboard, in screenshot pixels on the last display seen. Scroll distances are in the same pixels. |
 | `open_app`, `open_url`, `wait` | Open an app or an http(s) link in the background; wait up to 10 seconds for slow loads. |
 | `move_window`, `set_fullscreen` | Move a window to another display, or toggle full screen. |
 | `draw_shape`, `draw_text`, `say`, `clear_drawings` | Draw and label over the screen, and place reply bubbles. Drawings never block clicks. |
@@ -184,10 +188,10 @@ Writes that look like passwords, codes, keys or card numbers are refused.
   `~/.claude`, `~/.aws` and browser profiles.
 - Refused commands: `sudo`, `rm -rf`, `security`, `ssh`, `scp`, `curl`, `wget`, `nc`, and pipes into a shell.
 
-Scripts can drive the screen with `"$STARDIVE_BIN" act TOOL ARGS` or the Python module `stardive`. Bash is not
-paused while you hold the talk key. Turn scripts off in Settings to remove Bash.
+Scripts can't see or control the screen: the sandbox keeps them away from it. Bash is not paused while you hold the
+talk key. Turn scripts off in Settings to remove Bash.
 
-**Connectors and Claude Code.** A session starts with only Stardive's tools. Claude can ask for one of your
+**Connectors and Claude Code.** A session starts with only Stardive's tools and web search. Claude can ask for one of your
 claude.ai connectors or MCP servers, or for a Claude Code subtask. A bubble asks: **This task**, **This session**
 (until Stardive quits, the call ends, or 4 hours idle), **Always** (revoke in Settings) or **No**. You can answer
 aloud: a separate Sonnet call judges your words and acts only at confidence 0.8 or higher. Always is click-only; a
@@ -203,7 +207,7 @@ output. Stardive passes the bare aliases `sonnet`, `opus` and `haiku`, so the CL
 Opus Fast is `opus` plus `"fastMode": true` in `--settings`. The command line is in
 `Sources/StardiveCore/ClaudeCommand.swift`:
 
-- `--tools ""` (or `Bash` with scripts on), `--allowedTools mcp__stardive` and `--strict-mcp-config` leave only
+- `--tools WebSearch` (plus `Bash` with scripts on), `--allowedTools mcp__stardive` and `--strict-mcp-config` leave only
   Stardive's server. Granting a claude.ai connector drops strict mode and denies the other connectors' tools.
 - `--permission-mode dontAsk`, `--permission-prompts none`, `--setting-sources project` and
   `--disable-slash-commands` are set. The system prompt is Stardive's own.

@@ -56,3 +56,20 @@ struct KeyComboTests {
         #expect(throws: KeyCombo.ParseError.unknownKey("hyper")) { try KeyCombo.parse("hyper+a") }
     }
 }
+
+struct KeyStrokeTests {
+    private func strokes(_ combo: String) throws -> [String] {
+        try KeyCombo.parse(combo).strokes.map { "\($0.keyCode)\($0.isDown ? "↓" : "↑")\($0.flags.rawValue >> 16)" }
+    }
+
+    /// iPhone Mirroring passes keys on one by one: a ⌘ that was only a flag on the A typed an A.
+    @Test func modifiersGoDownBeforeTheKeyAndUpAfterIt() throws {
+        #expect(try strokes("cmd+a") == ["55↓16", "0↓16", "0↑16", "55↑0"])
+        #expect(try strokes("cmd+shift+t") == ["56↓2", "55↓18", "17↓18", "17↑18", "55↑2", "56↑0"])
+    }
+
+    @Test func aPlainKeyIsJustItself() throws {
+        #expect(try strokes("return") == ["36↓0", "36↑0"])
+        #expect(try KeyCombo.parse("return").strokes.allSatisfy { !$0.isModifier })
+    }
+}

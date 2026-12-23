@@ -134,6 +134,7 @@ public enum ConnectorCatalog {
         "claude docs": "the user's Claude Docs documents",
         "playwright": "drive a headless browser: open pages, click, fill forms",
         "browser-use": "automate a browser, including the user's logged-in Chrome",
+        "ardia": "the user's main browser: read and use its tabs and logins",
         "discord": "Discord messages and channels",
         "imessage": "iMessage chats",
         "claude code": "full agent: the user's files, code, shell, web search, CLAUDE.md",

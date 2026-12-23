@@ -32,7 +32,7 @@ struct SettleTests {
 
     @Test func givesUpAfterOneAndAHalfSeconds() {
         var s = Settler()
-        for t in stride(from: 0.0, through: 1.5, by: 0.033) { s.changed(at: t) }
+        for (i, t) in stride(from: 0.0, through: 1.5, by: 0.033).enumerated() { s.frame(Set((i * 5)..<(i * 5 + 5)), at: t) }
         #expect(s.outcome(at: 1.5) == .stillChanging(ignored: 0))
         #expect(Settler.describe(.stillChanging(ignored: 0)) == "still changing after 1.5 s")
         #expect(Settler.describe(.settled(after: 0.3204, ignored: 0)) == "settled in 320 ms")
@@ -72,18 +72,6 @@ struct SettleTests {
         #expect(settle(s) == .settled(after: 0.12, ignored: 0))
     }
 
-    /// SCK's dirty rects are taken as output pixels when they fit the 64×40 frame, else as display points or pixels.
-    @Test func dirtyRectsMapToCellsInAnyOfTheirUnits() {
-        let display = CGSize(width: 1440, height: 900)
-        let inOutput = DirtyCells.cells([CGRect(x: 32, y: 20, width: 2, height: 2)], display: display, scale: 2)
-        let inPoints = DirtyCells.cells([CGRect(x: 720, y: 450, width: 45, height: 45)], display: display, scale: 2)
-        let inPixels = DirtyCells.cells([CGRect(x: 1440, y: 900, width: 90, height: 90)], display: display, scale: 2)
-        #expect(inOutput == [cell(32, 20), cell(33, 20), cell(32, 21), cell(33, 21)])
-        #expect(inPoints == inOutput)
-        #expect(inPixels == inOutput)
-        #expect(DirtyCells.cells([], display: display, scale: 2).isEmpty)
-    }
-
     /// The L3 comparison: a screen busy for a known time, settle vs the old fixed 400 ms plus Sonnet's usual wait.
     @Test func latencyOnKnownBusyTimes() {
         let page: Set<Int> = Set(0..<200)
@@ -110,15 +98,6 @@ struct SettleTests {
         #expect(out.content.contains { $0["type"] == "image" })
     }
 
-    /// Dirty rects measured live (2026-12-17) came in output pixels: fractional, within the 64×40 frame.
-    @Test func measuredDirtyRectsMapAsOutputPixels() {
-        let cells = DirtyCells.cells([CGRect(x: 3.2, y: 10.4, width: 27.7, height: 4.85)], display: CGSize(width: 2560, height: 1440), scale: 1)
-        #expect(cells.contains(3 + 10 * 64))
-        #expect(cells.contains(30 + 15 * 64))
-        #expect(!cells.contains(31 + 10 * 64))
-        #expect(cells.count == 28 * 6)
-    }
-
     @Test func actionsReportHowLongTheScreenTookToSettle() async {
         let desktop = RecordingDesktop()
         let tools = StardiveTools(desktop: desktop, overlay: RecordingOverlay(), settle: .zero, seen: .testing, log: { _ in })
@@ -133,8 +112,90 @@ struct SettleTests {
     }
 }
 
+/// What each cell's pixels say, whatever part of the screen the stream calls dirty.
+struct DirtyCellsTests {
+    static let bytesPerRow = DirtyCells.columns * DirtyCells.pixels * 4
+    let blank = [UInt8](repeating: 200, count: bytesPerRow * DirtyCells.rows * DirtyCells.pixels)
+
+    func changed(_ edit: (inout [UInt8]) -> Void) -> Set<Int> {
+        var new = blank
+        edit(&new)
+        return blank.withUnsafeBytes { old in new.withUnsafeBytes { DirtyCells.changed(from: old, to: $0, bytesPerRow: Self.bytesPerRow) } }
+    }
+
+    @Test func onlyCellsWhosePixelsMovedCount() {
+        #expect(changed { _ in }.isEmpty)
+        // One pixel in the last row and column of cell (10, 5), one in the last cell.
+        #expect(changed { $0[(5 * 8 + 7) * Self.bytesPerRow + (10 * 8 + 7) * 4] = 60; $0[$0.count - 4] = 0 } == [5 * 64 + 10, 2559])
+    }
+
+    @Test func faintNoiseDoesntCount() {
+        #expect(changed { for i in $0.indices { $0[i] += 3 } }.isEmpty)
+        #expect(changed { $0[0] += 8 } == [0])
+    }
+
+    /// Measured on the user's 1080x1920 display: the stream draws it 22.5 cells wide, starting at 20.75.
+    @Test func aPortraitDisplayFillsOnlyTheMiddleOfTheGrid() {
+        let portrait = CGSize(width: 1080, height: 1920)
+        let all = DirtyCells.cells(in: [CGRect(origin: .zero, size: portrait)], source: portrait)
+        #expect(Set(all.map { $0 % 64 }) == Set(20...43))
+        #expect(Set(all.map { $0 / 64 }) == Set(0...39))
+        #expect(DirtyCells.cell(at: .zero, source: portrait) == 20)
+        #expect(DirtyCells.cell(at: CGPoint(x: 540, y: 960), source: portrait) == 20 * 64 + 32)
+        #expect(DirtyCells.cell(at: CGPoint(x: 1079, y: 1919), source: portrait) == 39 * 64 + 43)
+        #expect(DirtyCells.cell(at: CGPoint(x: 1080, y: 0), source: portrait) == nil)
+    }
+}
+
 struct AnimationHistoryTests {
     let t0 = Date(timeIntervalSince1970: 0)
+
+    /// A drag moves the page for seconds before its settle starts: its own motion must not pass for animation.
+    @Test func whatAnActionChangesWhileItRunsIsNotAnimation() {
+        var h = AnimationHistory()
+        for i in 0..<4 { h.record([1], at: t0 + Double(i) * 0.1) }
+        h.freeze(at: t0 + 0.4)
+        for i in 5..<40 { h.record([1, 2, 3], at: t0 + Double(i) * 0.1) }
+        #expect(h.recent(at: t0 + 4) == [[1], [1], [1], [1]])
+        #expect(h.actionStarted(at: t0 + 4) == [[1], [1], [1], [1]])
+        #expect(!h.isFrozen)
+        h.record([9], at: t0 + 4.1)
+        #expect(h.recent(at: t0 + 4.2) == [[9]])
+    }
+
+    /// A page that painted for a while and then stood still is not animation: the clicks after it still land on it.
+    @Test func aSlowPageThatStoppedDoesntBlindTheNextActions() {
+        let page: Set<Int> = Set(0..<200)
+        var h = AnimationHistory()
+        var slow = Settler()
+        for t in stride(from: 0.0, through: 1.2, by: 0.033) { slow.frame(page, at: t) }
+        h.settled(slow, slow.outcome(at: 1.35), at: t0)
+        for n in 1...3 {
+            let start = t0 + Double(n) * 0.4
+            var probe = BackgroundProbe(before: h.recent(at: start))
+            probe.frame(page)
+            #expect(probe.landed)
+            var next = Settler(before: h.actionStarted(at: start))
+            next.frame(page, at: 0.05)
+            h.settled(next, next.outcome(at: 0.2), at: start + 0.2)
+        }
+    }
+
+    /// A video still playing when one action's settle gives up is known as animation to an action right after it.
+    @Test func whatNeverStoppedMovingCarriesOver() {
+        var first = Settler()
+        for t in stride(from: 0.0, through: 1.5, by: 0.05) { first.frame([7, 8, 9, 10], at: t) }
+        first.frame([50, 51, 52, 53], at: 0.1)
+        #expect(first.moving == [7, 8, 9, 10])
+        var h = AnimationHistory()
+        #expect(first.outcome(at: 1.5) == .stillChanging(ignored: 0))
+        h.settled(first, first.outcome(at: 1.5), at: t0)
+        var probe = BackgroundProbe(before: h.recent(at: t0 + 0.05))
+        probe.frame([7, 8, 9, 10])
+        #expect(!probe.landed)
+        probe.frame([20])
+        #expect(probe.landed)
+    }
 
     @Test func anActionTakesOnlyIdleFramesAndClearsThem() {
         var h = AnimationHistory()
