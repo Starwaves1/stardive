@@ -1149,6 +1149,42 @@ struct MenuShortcutTests {
     }
 }
 
+/// The window Claude's keys go to once the one it worked in may be gone. Windows as macOS lists them around an Open panel.
+struct CurrentWindowTests {
+    let content = ListedWindow(pid: 60, number: 77, layer: 0, bounds: CGRect(x: 0, y: 0, width: 1440, height: 900))
+    let titleStrip = ListedWindow(pid: 60, number: 80, layer: 0, alpha: 0, bounds: CGRect(x: 0, y: -32, width: 1440, height: 32))
+    let sheet = ListedWindow(pid: 60, number: 102, layer: 0, bounds: CGRect(x: 280, y: 226, width: 880, height: 448))
+    let other = ListedWindow(pid: 60, number: 90, layer: 0, bounds: CGRect(x: 50, y: 50, width: 600, height: 400))
+
+    func current(_ window: UInt32, _ windows: [ListedWindow], raisable: Set<UInt32> = [77, 90]) -> UInt32? {
+        ListedWindow.current(window, of: 60, raisable: raisable, in: windows)?.number
+    }
+
+    /// 2026-12-23: keys were aimed at the title strip, and typing failed with "couldn't bring Claude's window forward".
+    @Test func aClosedPanelLeavesTheFullScreenWindowNotItsTitleStrip() {
+        #expect(current(102, [titleStrip, content]) == 77)
+    }
+
+    @Test func aSheetsKeysGoToTheWindowItHangsFrom() {
+        #expect(current(102, [sheet, content, other]) == 77)
+        // The user is in another window of the same app: Claude's keys must not go there.
+        #expect(current(102, [other, sheet, content]) == 77)
+    }
+
+    @Test func aWindowStillThereStaysEvenBehindAnother() {
+        #expect(current(77, [other, content]) == 77)
+    }
+
+    @Test func withoutAccessibilityTheWindowListDecides() {
+        #expect(current(102, [sheet, content], raisable: []) == 102)
+        #expect(current(5, [content, other], raisable: []) == 77)
+    }
+
+    @Test func anotherAppsWindowIsNeverTaken() {
+        #expect(current(102, [ListedWindow(pid: 9, number: 102, layer: 0, bounds: content.bounds)]) == nil)
+    }
+}
+
 /// Which window input at a point belongs to, from the window list.
 struct WindowUnderPointTests {
     let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)

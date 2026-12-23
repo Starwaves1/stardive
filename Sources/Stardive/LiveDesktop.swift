@@ -288,7 +288,7 @@ struct LiveDesktop: Desktop {
     /// WebKit then handle them in place, without activating the app or moving the user's pointer. A text input clicked this way
     /// also gets Accessibility focus, so web fields take the typing posted after it.
     func backgroundClick(at point: CGPoint, count: Int, in app: TargetApp, display: UInt32, probe: Duration) async throws -> BackgroundOutcome {
-        guard WindowTarget.available, let live = await self.app(at: point), live.pid == app.pid else { return .skipped }
+        guard WindowTarget.available, let live = await self.app(at: point), live.pid == app.pid, !Self.isFilePanel(live) else { return .skipped }
         let frame = CGDisplayBounds(display)
         let target = DirtyCells.cell(at: CGPoint(x: point.x - frame.minX, y: point.y - frame.minY), source: frame.size)
         return try await changes.probe(display: display, focus: Self.cells(of: live.bounds, on: display), target: target,
@@ -305,7 +305,7 @@ struct LiveDesktop: Desktop {
     }
 
     func backgroundScroll(at point: CGPoint, dx: Int, dy: Int, in app: TargetApp, display: UInt32, probe: Duration) async throws -> BackgroundOutcome {
-        guard WindowTarget.available, let live = await self.app(at: point), live.pid == app.pid else { return .skipped }
+        guard WindowTarget.available, let live = await self.app(at: point), live.pid == app.pid, !Self.isFilePanel(live) else { return .skipped }
         return try await changes.probe(display: display, focus: Self.cells(of: live.bounds, on: display), target: nil,
                                        points: CGDisplayBounds(display).size, scale: Self.scale(of: display), within: probe) {
             try postToWindow(scrollEvent(at: point, dx: dx, dy: dy), live, at: point)
@@ -320,6 +320,13 @@ struct LiveDesktop: Desktop {
                            localPoint: CGPoint(x: point.x - window.bounds.minX, y: point.y - window.bounds.minY))
         event.setIntegerValueField(.eventSourceUserData, value: stardiveEventTag)
         event.postToPid(window.pid)
+    }
+
+    /// An Open or Save panel, a sheet or its own window: another process (AppKit's openAndSavePanelService) draws it, so what
+    /// is posted to its app never reaches it; only the real pointer does.
+    private static func isFilePanel(_ window: TargetApp) -> Bool {
+        let element = WindowAX.window(pid: window.pid, id: window.window) ?? WindowAX.sheet(pid: window.pid, id: window.window)
+        return ["open-panel", "save-panel"].contains(element.flatMap(WindowAX.identifier))
     }
 
     /// Gives the text input at `point` Accessibility focus; anything else is left alone.
@@ -582,15 +589,11 @@ struct LiveDesktop: Desktop {
         return Set(names.compactMap { $0?.lowercased() })
     }
 
-    /// The same window by number; once it's gone from screen (closed, minimized, another Space) its app's frontmost
-    /// window; while the app runs with none on screen, the window as last seen, so keys keep going to that app.
+    /// The window keys for `window` go to (`ListedWindow.current`), on screen now; while the app runs with none on screen,
+    /// the window as last seen, so keys keep going to that app.
     func refresh(_ window: TargetApp) async -> TargetApp? {
-        let list = Self.windowList()
-        if let same = list.first(where: { $0[kCGWindowNumber as String] as? UInt32 == window.window }).flatMap(target) {
-            return same
-        }
-        if let other = list.first(where: { $0[kCGWindowOwnerPID as String] as? pid_t == window.pid }).flatMap(target) {
-            return other
+        if let now = ListedWindow.current(window.window, of: window.pid, raisable: WindowAX.windowIDs(pid: window.pid), in: Self.listedWindows()) {
+            return TargetApp(pid: now.pid, bundleID: window.bundleID, window: now.number, bounds: now.bounds)
         }
         return kill(window.pid, 0) == 0 ? window : nil
     }
@@ -753,6 +756,8 @@ enum WindowAX {
 
     static func role(_ element: AXUIElement) -> String? { value(element, kAXRoleAttribute) as? String }
 
+    static func identifier(_ element: AXUIElement) -> String? { value(element, kAXIdentifierAttribute) as? String }
+
     static func subrole(_ element: AXUIElement) -> String? { value(element, kAXSubroleAttribute) as? String }
 
     private typealias GetWindow = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
@@ -770,10 +775,24 @@ enum WindowAX {
     }
 
     /// `pid`'s window numbered `id`.
-    static func window(pid: pid_t, id: UInt32) -> AXUIElement? {
+    static func window(pid: pid_t, id: UInt32) -> AXUIElement? { windows(pid: pid).first { self.id(of: $0) == id } }
+
+    /// `pid`'s windows: not its sheets, nor the hidden title strip of a full-screen one.
+    private static func windows(pid: pid_t) -> [AXUIElement] {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.5)
-        return (value(app, kAXWindowsAttribute) as? [AXUIElement] ?? []).first { self.id(of: $0) == id }
+        return value(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+    }
+
+    static func windowIDs(pid: pid_t) -> Set<UInt32> { Set(windows(pid: pid).compactMap(id)) }
+
+    /// The sheet with window number `id` on one of `pid`'s windows, whichever of them is key.
+    static func sheet(pid: pid_t, id: UInt32) -> AXUIElement? {
+        for window in windows(pid: pid) {
+            let children = value(window, kAXChildrenAttribute) as? [AXUIElement] ?? []
+            if let sheet = children.first(where: { role($0) == kAXSheetRole as String && self.id(of: $0) == id }) { return sheet }
+        }
+        return nil
     }
 
     static func focusedWindow(pid: pid_t) -> AXUIElement? {

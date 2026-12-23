@@ -68,8 +68,9 @@ public final class QuietInput: @unchecked Sendable {
     /// The window Claude last clicked, scrolled, dragged in, opened or moved.
     public var target: TargetWindow? { lock.withLock { aimed } }
 
-    /// Claude works in `app`'s window from now on.
+    /// Claude works in `app`'s window from now on: for a sheet the window it hangs from, which is still there once it closes.
     func aim(at app: TargetApp, _ desktop: any Desktop) async {
+        let app = await desktop.refresh(app) ?? app
         let displays = (try? await desktop.displays()) ?? []
         lock.withLock {
             aimed = TargetWindow(app, in: displays)
