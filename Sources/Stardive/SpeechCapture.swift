@@ -17,6 +17,9 @@ final class SpeechCapture {
         }
     }
 
+    /// The mic didn't open while the hold is still held. Never called for a hold already let go, cancelled or superseded.
+    var onOpenError: ((Error) -> Void)?
+
     private let recognizer = SFSpeechRecognizer(locale: Locale.current) ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private var lease: MicEngine.Lease?
     private var request: SFSpeechAudioBufferRecognitionRequest?
@@ -68,6 +71,7 @@ final class SpeechCapture {
                 self.task = nil
                 self.request = nil
                 self.resolve()
+                self.onOpenError?(error)
             }
         }
     }

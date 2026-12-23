@@ -154,7 +154,9 @@ final class OverlayView: NSView {
 @MainActor
 enum OverlayWindow {
     static func make(frame: NSRect, title: String) -> NSWindow {
-        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        // A panel, so clicking one never brings Stardive forward.
+        let window = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        window.hidesOnDeactivate = false
         window.title = title
         window.isOpaque = false
         window.backgroundColor = .clear
@@ -175,22 +177,28 @@ extension NSScreen {
     }
 }
 
-/// The current reply as a small bubble window. Left out of Claude's screenshots by title.
+/// The current reply as a small bubble window; the user clicks it to close it. Left out of Claude's screenshots by title.
+/// It takes the mouse only while the user's own pointer is over the bubble, so Claude's clicks go through to what's under it.
 @MainActor
 final class ReplyWindow {
     private let window = OverlayWindow.make(frame: .zero, title: Replies.windowTitle)
     private let view = ReplyView()
     private var shown: Bubble?
     private var styledWith: Theme?
+    private var box = CGRect.zero
+    private var pointerWatch: Any?
+    var onClick: () -> Void = {}
 
     init() {
         window.contentView = view
+        view.onClick = { [weak self] in self?.onClick() }
         window.alphaValue = 0
+        PromptArea.onShow = { [weak self] in self?.restyle() }
     }
 
     private var reply: Replies.Reply?
 
-    /// Redraws the bubble on screen with the current theme.
+    /// Lays out and draws the bubble on screen again: the theme changed, or an approval prompt came up under it.
     func restyle() {
         guard let reply else { return }
         shown = nil
@@ -203,6 +211,7 @@ final class ReplyWindow {
         shown = reply?.bubble
         styledWith = ThemeNow.theme
         guard let bubble = reply?.bubble else {
+            watchPointer(false)
             NSAnimationContext.runAnimationGroup({ $0.duration = 0.3; window.animator().alphaValue = 0 }) { [window] in
                 MainActor.assumeIsolated { if window.alphaValue == 0 { window.orderOut(nil) } }
             }
@@ -210,15 +219,34 @@ final class ReplyWindow {
         }
         let screens = NSScreen.screens.map(\.displayBounds)
         let pointer = NSEvent.globalPointer
-        let placed = ReplyAnchor.place(bubble, pointer: pointer,
-                                       agent: AgentPointer.anchor.point(at: ProcessInfo.processInfo.systemUptime), screens: screens)
+        let anchored = ReplyAnchor.place(bubble, pointer: pointer,
+                                         agent: AgentPointer.anchor.point(at: ProcessInfo.processInfo.systemUptime), screens: screens)
+        let placed = ReplyAnchor.clear(anchored, of: PromptArea.frame, pointer: pointer, screens: screens)
         let (box, bounds) = OverlayRenderer.layout(placed, pointer: pointer, screens: screens)
         var styled = placed
         if bubble.style.isPlain { styled.style = ThemeNow.theme.bubbleStyle(size: bubble.style.size, on: NSScreen.displayID(holding: box)) }
         view.set(styled, box: box, origin: bounds.origin)
+        self.box = box
+        watchPointer(true)
         window.setFrame(NSScreen.cocoaRect(bounds), display: true)
         window.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { $0.duration = 0.15; window.animator().alphaValue = 1 }
+    }
+
+    private func watchPointer(_ on: Bool) {
+        window.ignoresMouseEvents = !(on && box.contains(NSEvent.globalPointer))
+        if on, pointerWatch == nil {
+            pointerWatch = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
+                let (point, theirs) = (event.cgEvent?.location, !isStardiveEvent(userData: event.cgEvent?.getIntegerValueField(.eventSourceUserData)))
+                MainActor.assumeIsolated {
+                    guard let self, let point, theirs else { return }
+                    self.window.ignoresMouseEvents = !self.box.contains(point)
+                }
+            }
+        } else if !on, let watch = pointerWatch {
+            NSEvent.removeMonitor(watch)
+            pointerWatch = nil
+        }
     }
 }
 
@@ -226,8 +254,15 @@ final class ReplyView: NSView {
     private var bubble: Bubble?
     private var box = CGRect.zero
     private var origin = CGPoint.zero
+    var onClick: () -> Void = {}
 
     override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard !isStardiveEvent(userData: event.cgEvent?.getIntegerValueField(.eventSourceUserData)) else { return }
+        onClick()
+    }
 
     func set(_ bubble: Bubble, box: CGRect, origin: CGPoint) {
         (self.bubble, self.box, self.origin) = (bubble, box, origin)

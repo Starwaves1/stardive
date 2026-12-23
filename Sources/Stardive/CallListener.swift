@@ -7,7 +7,8 @@ import Speech
 @MainActor
 final class CallListener {
     var onPartial: (String) -> Void = { _ in }
-    var onUtterance: (String) -> Void = { _ in }
+    /// What the user said, and from when to when.
+    var onUtterance: (String, DateInterval) -> Void = { _, _ in }
     var onTick: () -> Void = {}
     /// The input device changed or recognition failed; the caller restarts listening.
     var onTrouble: (String) -> Void = { _ in }
@@ -18,6 +19,8 @@ final class CallListener {
     private var lease: MicEngine.Lease?
     private var task: SFSpeechRecognitionTask?
     private var segmenter = UtteranceSegmenter()
+    /// When the first words of what the user is saying now came in.
+    private var utteranceBegan: Date?
     private var ticker: Timer?
     private var requestStarted = Date()
     /// The current recognition request; late results from earlier ones are dropped.
@@ -73,6 +76,7 @@ final class CallListener {
         task = nil
         feed.request = nil
         segmenter.reset()
+        utteranceBegan = nil
         token += 1
     }
 
@@ -80,16 +84,20 @@ final class CallListener {
     func discardUtterance() {
         guard lease != nil else { return }
         segmenter.reset()
+        utteranceBegan = nil
         newRequest()
     }
 
     private func tick() {
         onTick()
-        if let utterance = segmenter.finished(at: Date()) {
+        let now = Date()
+        if let utterance = segmenter.finished(at: now) {
+            let began = min(utteranceBegan ?? now, now)
+            utteranceBegan = nil
             onPartial("")
-            onUtterance(utterance)
+            onUtterance(utterance, DateInterval(start: began, end: now))
             newRequest()
-        } else if segmenter.partial.isEmpty, Date().timeIntervalSince(requestStarted) > 50 {
+        } else if segmenter.partial.isEmpty, now.timeIntervalSince(requestStarted) > 50 {
             newRequest()
         }
     }
@@ -127,7 +135,9 @@ final class CallListener {
                 guard let self, mine == self.token else { return }
                 if let failure, text == nil { return self.recognitionFailed(failure) }
                 guard let text else { return }
-                self.segmenter.heard(text, segmentEnded: ended, at: Date())
+                let now = Date()
+                self.segmenter.heard(text, segmentEnded: ended, at: now)
+                if self.utteranceBegan == nil, !self.segmenter.partial.isEmpty { self.utteranceBegan = now }
                 self.onPartial(self.segmenter.partial)
             }
         }

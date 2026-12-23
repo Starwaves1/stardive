@@ -119,6 +119,16 @@ public struct Replies: Sendable, Equatable {
                         isNotice: true)
     }
 
+    /// Claude can't be reached: stays put until Claude acts, the turn ends or the user closes it. `outageLifetime` outlasts
+    /// claude's longest wait between tries.
+    public mutating func unreachable(_ text: String, pointer: CGPoint, at now: Date) {
+        if current?.source != text { say(Bubble(text), pointer: pointer, at: now) }
+        guard let shown = current else { return }
+        current = Reply(bubble: shown.bubble, stay: .until(now + Self.outageLifetime), source: text, isNotice: true)
+    }
+
+    public static let outageLifetime: TimeInterval = 120
+
     /// The task's final answer stays for `lifetime`, or until the user speaks. When it repeats what is on screen,
     /// the bubble keeps its place.
     @discardableResult
@@ -217,6 +227,8 @@ public enum BubbleLayout {
     public static let offset = CGSize(width: 16, height: 22)
     public static let flippedGap: CGFloat = 10
     public static let margin: CGFloat = 8
+    /// Between a reply and the approval prompt it steps around.
+    public static let avoidGap: CGFloat = 10
 
     public static func frame(_ size: CGSize, placement: Bubble.Placement, pointer: CGPoint, screens: [CGRect]) -> CGRect {
         switch placement {
@@ -234,6 +246,22 @@ public enum BubbleLayout {
         if box.maxX > screen.maxX - margin { box.origin.x = p.x - flippedGap - size.width }
         if box.maxY > screen.maxY - margin { box.origin.y = p.y - flippedGap - size.height }
         return keepOn(screen, box)
+    }
+
+    /// `box` moved off `avoidRect`: just above or below it, whichever is nearer and fits on the display, or beside it when
+    /// `box` is too tall for either.
+    static func clear(_ box: CGRect, of avoidRect: CGRect, screens: [CGRect]) -> CGRect {
+        guard box.intersects(avoidRect.insetBy(dx: -avoidGap, dy: -avoidGap)) else { return box }
+        let room = screen(for: box.origin, screens).insetBy(dx: margin, dy: margin)
+        let above = avoidRect.minY - avoidGap - box.height
+        let below = avoidRect.maxY + avoidGap
+        let rows = [above, below].filter { $0 >= room.minY && $0 + box.height <= room.maxY }
+        if let y = rows.min(by: { abs($0 - box.minY) < abs($1 - box.minY) }) {
+            return CGRect(origin: CGPoint(x: box.minX, y: y), size: box.size)
+        }
+        let columns = [avoidRect.maxX + avoidGap, avoidRect.minX - avoidGap - box.width]
+        guard let x = columns.first(where: { $0 >= room.minX && $0 + box.width <= room.maxX }) else { return box }
+        return CGRect(origin: CGPoint(x: x, y: box.minY), size: box.size)
     }
 
     static func keepOn(_ screen: CGRect, _ box: CGRect) -> CGRect {
@@ -298,6 +326,17 @@ public enum ReplyAnchor {
         else { return bubble }
         var moved = bubble
         moved.placement = .near(agent)
+        return moved
+    }
+
+    /// `bubble` pinned clear of `avoidRect` (the approval prompt on screen) when it would cover it.
+    public static func clear(_ bubble: Bubble, of avoidRect: CGRect?, pointer: CGPoint, screens: [CGRect]) -> Bubble {
+        guard let avoidRect else { return bubble }
+        let (box, _) = OverlayRenderer.layout(bubble, pointer: pointer, screens: screens)
+        let clear = BubbleLayout.clear(box, of: avoidRect, screens: screens)
+        guard clear != box else { return bubble }
+        var moved = bubble
+        moved.placement = .at(clear.origin)
         return moved
     }
 }

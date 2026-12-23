@@ -4,8 +4,8 @@ import StardiveCore
 /// Right Option = push-to-talk; Esc twice within `doubleTapWindow` = stop. A modifier talk key held with a key, another
 /// modifier or a click is the user's app's shortcut: the hold begins only after `chordGrace` alone, and a chord after that
 /// drops it (`onTalkCancelled`). Only the user's own keyboard makes a chord, never Wispr's synthetic ⌘V.
-/// The user's mouse and other keys never interrupt Claude: stopping is only ever Esc Esc, a spoken stop, or Stop. Events Stardive posted for the agent carry
-/// `stardiveEventTag` and are ignored.
+/// The user's mouse and other keys never interrupt Claude: stopping is only ever Esc Esc, holding the talk key, a spoken stop, or
+/// Stop. Events Stardive posted for the agent carry `stardiveEventTag` and are ignored.
 /// A missed talk-key up is caught by the next down edge or the next hardware modifier change, never by a key-state poll.
 @MainActor
 final class KeyWatcher {

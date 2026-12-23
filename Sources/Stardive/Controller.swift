@@ -29,6 +29,8 @@ final class Controller: ObservableObject {
     /// Drops a hold whose key-up never arrived, so a lost event can't leave the mic and pill on for good.
     private var holdWatchdog: Task<Void, Never>?
     private static let holdLimit: Duration = .seconds(180)
+    /// Stops the running task once the talk key has been held long enough; a release or chord before then cancels it.
+    private var holdStopTask: Task<Void, Never>?
     @Published private(set) var call: CallStatus = .off
     @Published private(set) var history = ChatHistory()
     @Published private(set) var missingPermissions: [Permission] = Permission.missing
@@ -67,6 +69,7 @@ final class Controller: ObservableObject {
     private var calls = CallAttempts()
     /// Each opening of the call's mic, and each reconnect wait, so one that lands late is dropped.
     private var callAttempts = CallAttempts()
+    private var callReconnects = CallReconnects()
     /// Memory changes show in the history once their result says whether they happened.
     private var memorySteps: [String: String] = [:]
     @Published private(set) var memoryTree: String?
@@ -74,6 +77,7 @@ final class Controller: ObservableObject {
     /// The user's claude.ai connectors, from `claude mcp list` (cached an hour), and those granted for this task.
     @Published private(set) var found = ConnectorDiscovery.Found(connectors: [], failed: false)
     var connectors: [Connector] { found.connectors }
+    private var connectorRetry: Task<Void, Never>?
     /// Tool names sessions have seen, for the catalog's "good for" lines (names only, kept for this run).
     private var seenTools: [String] = []
     private let resolver = ServerResolver()
@@ -115,8 +119,15 @@ final class Controller: ObservableObject {
         live.value = loaded
         if let warning { StardiveLog.shared.write("app", warning) }
         eyes = options.fakeFixture.flatMap { try? FakeDesktop(path: URL(fileURLWithPath: $0), actionLog: nil) } ?? LiveDesktop(stardivePID: getpid())
-        voice = PushToTalk(wispr: WisprApp(), panel: CaptureWindow(), focus: AppFocus(), apple: SpeechCapture(),
+        let apple = SpeechCapture()
+        voice = PushToTalk(wispr: WisprApp(), panel: CaptureWindow(), focus: AppFocus(), apple: apple,
                            engine: { [live] in live.value.voiceEngine }, log: { StardiveLog.shared.write("voice", $0) })
+        apple.onOpenError = { [weak self] _ in
+            guard let self else { return }
+            keys.resetTalk()
+            dropHold("the microphone didn't start")
+            notify("Couldn't start the microphone.")
+        }
         drawings.onSay = { [weak self] in self?.say($0) }
         drawings.inputPaused = { [weak self] in (self?.voice.gatesInput ?? false) || (self?.callSpeech.speaking ?? false) }
         drawings.saidHost = { [weak self] in self?.conductor.named(host: $0) ?? false }
@@ -149,6 +160,7 @@ final class Controller: ObservableObject {
         listener.onPartial = { [weak self] partial in
             guard let self, case .listening = call else { return }
             call = .listening(partial: partial)
+            if !partial.isEmpty { callReconnects.healthy() }
             if callSpeech.partial(partial, at: Date()) { stopFromCall() }
         }
         listener.onTrouble = { [weak self] reason in self?.reconnectCall(reason) }
@@ -156,10 +168,10 @@ final class Controller: ObservableObject {
             guard let self, callSpeech.due(at: Date()) else { return }
             stopFromCall()
         }
-        listener.onUtterance = { [weak self] text in
+        listener.onUtterance = { [weak self] text, spoken in
             self?.callSpeech.resolved()
             self?.log("call heard \(text.count) characters")
-            self?.hear(text)
+            self?.hear(text, spoken: spoken)
         }
         keys.onDoubleEscape = { [weak self] in
             guard let self else { return }
@@ -192,10 +204,15 @@ final class Controller: ObservableObject {
 
     func stop() {
         dropHold()
-        closeSession(because: "the user stopped the task.")
+        stopTask(because: "the user stopped the task.")
+        log("stop")
+    }
+
+    /// Ends the task and everything it runs, leaving a hold alone.
+    private func stopTask(because reason: String) {
+        closeSession(because: reason)
         agentStatus = .stopped
         conductor.stopped(pointer: NSEvent.globalPointer, at: Date())
-        log("stop")
     }
 
     private func apply(_ settings: StardiveSettings) {
@@ -225,7 +242,17 @@ final class Controller: ObservableObject {
 
     func refreshConnectors() {
         Task {
-            found = await Task.detached { ConnectorDiscovery.load { try ConnectorDiscovery.claudeList() } }.value
+            let fresh = await Task.detached { ConnectorDiscovery.load { try ConnectorDiscovery.claudeList() } }.value
+            connectorRetry?.cancel()
+            connectorRetry = nil
+            if !fresh.failed || connectors.isEmpty { found = fresh }
+            guard fresh.failed else { return }
+            log("connectors not refreshed; keeping \(connectors.count) and trying again in 60 s")
+            connectorRetry = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(60))
+                guard !Task.isCancelled else { return }
+                self?.refreshConnectors()
+            }
         }
     }
 
@@ -405,7 +432,8 @@ final class Controller: ObservableObject {
         switch scope {
         case .no:
             guard let session else { return }
-            send("(Stardive: the user said no to \(connector.name); carry on without it.)", to: session, newSession: false) { _ in }
+            send("(Stardive: the user said no to \(connector.name); carry on without it.)", to: session, newSession: false,
+                 midTask: conductor.lifecycle.phase == .working) { _ in }
         case .once, .session, .always:
             guard session != nil else { return }
             let said = conductor.saidThisTask.joined(separator: "\n")
@@ -452,9 +480,11 @@ final class Controller: ObservableObject {
             // The call takes the mic: a hold in progress or still finishing is dropped and its pill goes.
             dropHold("call starting")
         }
+        disarmHold()
         conductor.startCall()
         call = .connecting
         callSpeech.resolved()
+        callReconnects = CallReconnects()
         otherCall = nil
         let thisCall = calls.begin()
         callWatch?.invalidate()
@@ -462,7 +492,7 @@ final class Controller: ObservableObject {
             MainActor.assumeIsolated { self?.checkOtherCall() }
         }
         log("call started")
-        connectCall("call listening") { [weak self] error in self?.reconnectCall(error) }
+        connectCall("call listening")
         Task { [weak self] in
             let users = await AudioProcesses.usersOffMain()
             guard let self, calls.isCurrent(thisCall), conductor.onCall else { return }
@@ -476,7 +506,7 @@ final class Controller: ObservableObject {
 
     /// Opens the call's mic. It takes effect only if nothing ended, paused or reopened the call in the meantime;
     /// otherwise the listener has already closed what it opened.
-    private func connectCall(_ connected: String, failed: @escaping (String) -> Void) {
+    private func connectCall(_ connected: String) {
         let attempt = callAttempts.begin()
         Task { [weak self] in
             guard let self else { return }
@@ -486,11 +516,14 @@ final class Controller: ObservableObject {
                 return
             } catch {
                 guard callAttempts.isCurrent(attempt), conductor.onCall else { return }
-                return failed("\(error)")
+                return reconnectCall("\(error)")
             }
             guard callAttempts.isCurrent(attempt) else { return }
             guard conductor.onCall, call.connected() else { return listener.stop() }
             log(connected)
+            try? await Task.sleep(for: CallReconnects.healthyAfter)
+            // Trouble, a pause or the end of the call has made this attempt stale by now.
+            if callAttempts.isCurrent(attempt) { callReconnects.healthy() }
         }
     }
 
@@ -521,24 +554,27 @@ final class Controller: ObservableObject {
         log("call ended (\(source))")
     }
 
-    /// The mic changed or recognition failed: show it, and start listening again after a moment.
-    private func reconnectCall(_ reason: String, attempt: Int = 1) {
+    /// The mic changed or recognition failed: show it, and start listening again after a moment. A mic that
+    /// keeps failing ends the call, which frees the talk key.
+    private func reconnectCall(_ reason: String) {
         guard conductor.onCall else { return }
+        guard let attempt = callReconnects.next() else {
+            log("call reconnects used up: \(reason)")
+            return endCall(goodbye: "Lost the microphone. Call ended.", from: "mic")
+        }
         log("call reconnecting (\(attempt)): \(reason)")
         listener.stop()
         callSpeech.resolved()
         call = .reconnecting
         let waiting = callAttempts.begin()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5 * Double(attempt)) { [weak self] in
-            MainActor.assumeIsolated { self?.retryListening(attempt, waiting: waiting) }
+            MainActor.assumeIsolated { self?.retryListening(waiting: waiting) }
         }
     }
 
-    private func retryListening(_ attempt: Int, waiting: UInt64) {
+    private func retryListening(waiting: UInt64) {
         guard conductor.onCall, call == .reconnecting, callAttempts.isCurrent(waiting) else { return }
-        connectCall("call reconnected") { [weak self] error in
-            if attempt < 4 { self?.reconnectCall(error, attempt: attempt + 1) } else { self?.notify("Lost the microphone. End the call and start it again.") }
-        }
+        connectCall("call reconnected")
     }
 
     /// A stop phrase on a call acts on the partial transcript, without waiting for the utterance to end.
@@ -577,13 +613,16 @@ final class Controller: ObservableObject {
             callSpeech.resolved()
             log("call paused: \(other?.name ?? "another call")")
         case .resume?:
-            connectCall("call resumed") { [weak self] error in self?.reconnectCall(error) }
+            connectCall("call resumed")
         case nil:
             break
         }
     }
 
+    /// Listens at once, which pauses Claude's input tools; the running task stops only once the hold is long enough.
     private func talkBegan() {
+        let stopAt = ContinuousClock.now + TalkKeyTracker.stopHoldDelay(for: keys.talkKey, chordGrace: KeyWatcher.chordGrace)
+        disarmHold()
         guard !conductor.onCall else { return }
         refreshPermissions()
         guard missingPermissions.isEmpty else {
@@ -598,7 +637,7 @@ final class Controller: ObservableObject {
         do {
             try voice.begin()
             isListening = true
-            holdWatchdog?.cancel()
+            if conductor.shouldStopOnTalkKey { armHoldStop(at: stopAt) }
             holdWatchdog = Task { [weak self] in
                 try? await Task.sleep(for: Self.holdLimit)
                 guard !Task.isCancelled, let self, isListening else { return }
@@ -613,10 +652,26 @@ final class Controller: ObservableObject {
         }
     }
 
-    /// Cancels the hold held or still finishing: nothing it heard is sent and its pill goes.
-    private func dropHold(_ reason: String? = nil) {
+    /// `deadline` counts from the key, not from here, so a slow start of the mic doesn't push the stop back.
+    private func armHoldStop(at deadline: ContinuousClock.Instant) {
+        holdStopTask = Task { [weak self] in
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            guard !Task.isCancelled, let self, isListening, conductor.shouldStopOnTalkKey else { return }
+            stopTask(because: "talk key held")
+            log("stop: talk key held")
+        }
+    }
+
+    private func disarmHold() {
         holdWatchdog?.cancel()
         holdWatchdog = nil
+        holdStopTask?.cancel()
+        holdStopTask = nil
+    }
+
+    /// Cancels the hold held or still finishing: nothing it heard is sent and its pill goes.
+    private func dropHold(_ reason: String? = nil) {
+        disarmHold()
         voice.cancel()
         isListening = false
         if let reason { log("hold dropped: \(reason)") }
@@ -625,8 +680,7 @@ final class Controller: ObservableObject {
     /// The talk key turned out to be part of a shortcut (right ⌥ + a key): the hold goes without a word, and focus never
     /// leaves the user's app.
     private func abandonHold() {
-        holdWatchdog?.cancel()
-        holdWatchdog = nil
+        disarmHold()
         voice.abandon()
         isListening = false
         log("hold cancelled: chord")
@@ -636,8 +690,7 @@ final class Controller: ObservableObject {
     /// superseded while its words were still coming says nothing. The hold is let go before this returns, so a press
     /// right after it always finds this hold finishing, never still held.
     private func talkEnded() {
-        holdWatchdog?.cancel()
-        holdWatchdog = nil
+        disarmHold()
         guard let ending = voice.keyUp() else { return }
         isListening = false
         Task {
@@ -654,10 +707,11 @@ final class Controller: ObservableObject {
     }
 
     /// While a request waits, a fresh Sonnet decides whether the user's words answer it; otherwise they go on as usual.
-    /// Stop and end-call phrases skip it and act at once.
-    private func hear(_ text: String) {
-        guard let request = conductor.pendingConnector, !conductor.skipsApproval(text) else { return act(on: text) }
+    /// Stop and end-call phrases skip it and act at once. `spoken`: when the user said it, on a call.
+    private func hear(_ text: String, spoken: DateInterval? = nil) {
+        guard let request = conductor.pendingConnector, !conductor.skipsApproval(text) else { return act(on: text, spoken: spoken) }
         prompt.thinking(true)
+        let task = conductor.taskNumber
         Task {
             let (verdict, reply) = await approvals.classify(request, utterance: text)
             var meter = UsageMeter()
@@ -668,7 +722,8 @@ final class Controller: ObservableObject {
             }
             prompt.thinking(false)
             log("approval: \(verdict.decision.rawValue) at \(verdict.confidence)")
-            guard conductor.pendingConnector == request else { return act(on: text) }
+            guard conductor.mayRetry(sentIn: task) else { return log("words dropped: the task was stopped or ended while they were classified") }
+            guard conductor.pendingConnector == request else { return act(on: text, spoken: spoken) }
             switch ApprovalOutcome.from(verdict, onCall: conductor.onCall) {
             case .grant(let scope):
                 if let pending = conductor.answerConnector(scope) { decide(scope, pending) }
@@ -677,7 +732,7 @@ final class Controller: ObservableObject {
             case .clickNeeded:
                 say("Click to allow it")
             case .passThrough:
-                act(on: text)
+                act(on: text, spoken: spoken)
             }
         }
     }
@@ -695,8 +750,10 @@ final class Controller: ObservableObject {
         memoryTree = nil
     }
 
-    private func act(on heard: String) {
-        let decision = conductor.heard(heard, at: Date())
+    private func act(on heard: String, spoken: DateInterval? = nil, isRetry: Bool = false) {
+        // Read first: hearing the user sets the task working, also when it was waiting for the user's reply.
+        let wasWorking = conductor.lifecycle.phase == .working
+        let decision = conductor.heard(heard, spoken: spoken, isRetry: isRetry, at: Date())
         if case .startNew = decision { history.newConversation(at: Date()) }
         history.userSaid(heard, at: Date())
         switch decision {
@@ -706,7 +763,7 @@ final class Controller: ObservableObject {
         case .bareAnswer:
             say(Conductor.bareAnswerReply)
         case .ignore:
-            log("bare answer on a call with no task; ignored")
+            log("nothing to act on: side talk, the wake word alone, or a bare answer with no task")
         case .endCall:
             endCall(from: "spoken")
         case .startNew(let text):
@@ -715,7 +772,7 @@ final class Controller: ObservableObject {
             agentStatus = .working
             guard let session else { return retry(heard, after: DesktopError("no session")) }
             let task = conductor.taskNumber, sessionGeneration = generation
-            send(text, to: session, newSession: false) { [weak self] error in
+            send(text, to: session, newSession: false, midTask: wasWorking) { [weak self] error in
                 guard let self else { return }
                 // A send throws only before its message is fully written, so a retry never repeats words claude read.
                 guard conductor.mayRetry(sentIn: task) else { return log("follow-up dropped (\(error)): the task was stopped or ended") }
@@ -727,21 +784,32 @@ final class Controller: ObservableObject {
 
     private func retry(_ heard: String, after error: Error) {
         log("follow-up failed: \(error); routing it again")
-        session?.stop()
-        session = nil
+        closeSession(because: "The task is starting over.")
         conductor.sessionExited()
-        act(on: heard)
+        act(on: heard, isRetry: true)
     }
 
-    /// Sends the user's words with the current screen, in order, without holding up the caller.
-    private func send(_ text: String, to session: AgentSession, newSession: Bool, failed: @escaping (Error) -> Void) {
+    private static let captureLimit: Duration = .seconds(5)
+
+    /// Sends the user's words with the current screen, in order, without holding up the caller. `midTask`: Claude is acting, so
+    /// the screen is the one it saw last rather than the one the user is on. A capture that fails or hangs sends no frame.
+    private func send(_ text: String, to session: AgentSession, newSession: Bool, midTask: Bool, failed: @escaping (Error) -> Void) {
         let previous = sending
         sending = Task { [eyes, seen] in
             await previous?.value
-            let display = try? await eyes.defaultDisplay()
-            var shot: Screenshot?
-            if let display { shot = try? await eyes.screenshot(display: display.id) }
-            let (message, jpeg) = Glimpse.attach(text, shot: shot, display: display, seen: seen, newSession: newSession)
+            var frame: (display: DisplayInfo, shot: Screenshot)?
+            do {
+                frame = try await Deadline.run(within: Self.captureLimit) {
+                    var display: DisplayInfo?
+                    if midTask { display = Glimpse.displayMidTask(seen: seen, in: try await eyes.displays()) }
+                    if display == nil { display = try await eyes.defaultDisplay() }
+                    guard let display else { throw DesktopError("no displays found") }
+                    return (display, try await eyes.screenshot(display: display.id))
+                }
+            } catch {
+                self.log("warning: no screenshot for this message: \(error)")
+            }
+            let (message, jpeg) = Glimpse.attach(text, shot: frame?.shot, display: frame?.display, seen: seen, newSession: newSession)
             do {
                 // Waits while claude starts up and isn't reading stdin yet, so not on the main thread.
                 try await Task.detached { try session.send(message, jpeg: jpeg) }.value
@@ -784,7 +852,7 @@ final class Controller: ObservableObject {
             session = new
             try new.start()
             log("task started pid=\(new.pid)")
-            send(text, to: new, newSession: true) { [weak self] error in
+            send(text, to: new, newSession: true, midTask: false) { [weak self] error in
                 guard let self, id == generation else { return }
                 log("task not sent: \(error)")
                 // Only a timeout is ours to handle: a stop or an exit (notRunning) is told by stop()/exited(), and acting
@@ -847,11 +915,20 @@ final class Controller: ObservableObject {
         case .toolResult(let id, let isError, _):
             if let step = memorySteps.removeValue(forKey: id) { history.step(isError ? "didn't save: \(step)" : step, at: Date()) }
             conductor.toolFinished(at: Date())
+        case .retrying(let attempt, let status):
+            log("claude can't get an answer (status \(status.map(String.init) ?? "none")), try \(attempt)")
+            conductor.retrying(status: status, pointer: NSEvent.globalPointer, at: Date())
+            if attempt == 1 {
+                Timer.scheduledTimer(withTimeInterval: Conductor.unreachableAfter + 0.05, repeats: false) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.conductor.checkUnreachable(pointer: NSEvent.globalPointer, at: Date()) }
+                }
+            }
         case .text(let text):
             conductor.activity(at: Date())
             say(text)
         case .finished(let isError, let result, _, _):
-            let result = isError && result.isEmpty ? "Something went wrong." : result
+            if isError { log("turn failed: \(result.prefix(200))") }
+            let result = isError ? conductor.failure(result) : result
             history.stardiveSaid(result, at: Date())
             drawings.hideCursor()
             logLength(conductor.finished(result, pointer: NSEvent.globalPointer, at: Date()))
@@ -886,6 +963,11 @@ final class Controller: ObservableObject {
         closeSession(because: "The task ended after a quiet spell.")
         agentStatus = .ready
         log("session closed after quiet period")
+    }
+
+    /// The user clicked the bubble.
+    func closeReply() {
+        conductor.replies.clear()
     }
 
     private func say(_ text: String) {

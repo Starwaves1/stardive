@@ -56,6 +56,16 @@ struct FrameTests {
         #expect(Glimpse.attach("hi", shot: nil, display: nil, seen: seen, newSession: false) == ("hi", nil))
     }
 
+    @Test func aMessageMidTaskShowsTheDisplayClaudeSawLast() {
+        let seen = seen()
+        let laptop = DisplayInfo(id: 1, name: "Built-in", frame: CGRect(x: 0, y: 0, width: 1440, height: 900), isMain: true)
+        let odyssey = DisplayInfo(id: 3, name: "Odyssey", frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080))
+        #expect(Glimpse.displayMidTask(seen: seen, in: [laptop, odyssey]) == nil)
+        seen.remember(nil, display: 3)
+        #expect(Glimpse.displayMidTask(seen: seen, in: [laptop, odyssey]) == odyssey)
+        #expect(Glimpse.displayMidTask(seen: seen, in: [laptop]) == nil)
+    }
+
     @Test func theImageGoesBeforeTheTextInOneUserMessage() throws {
         let line = StreamJSON.userMessage("open safari", jpeg: Data([0xFF, 0xD8]))
         let msg = try JSONDecoder().decode(JSONValue.self, from: line)

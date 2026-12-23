@@ -279,6 +279,15 @@ struct CallSpeechTests {
         #expect(!s.speaking && !s.due(at: t0 + 5))
     }
 
+    @Test func stopByNameActsOnThePartial() {
+        for text in ["Stardive, stop", "Hey Stardive, stop"] {
+            var speech = CallSpeech()
+            _ = speech.partial("Stardive", at: t0)
+            _ = speech.partial(text, at: t0 + 1)
+            #expect(speech.due(at: t0 + 1.3), "\(text)")
+        }
+    }
+
     @Test func aStopThatGrowsIntoARequestDoesNotFire() {
         var s = CallSpeech()
         _ = s.partial("stop", at: t0)
@@ -345,6 +354,104 @@ struct DictationAndWakeWordTests {
         #expect(Utterance.isEndCall("star dive end call"))
     }
 
+    func wakeWordCall() -> Conductor {
+        var c = Conductor()
+        c.startCall()
+        c.requireWakeWord = true
+        return c
+    }
+
+    func spoken(_ start: TimeInterval, _ end: TimeInterval) -> DateInterval {
+        DateInterval(start: t0 + start, end: t0 + end)
+    }
+
+    @Test(arguments: ["Stardive", "Hey Stardive.", "ok star dive", "Stardive? Stardive!"])
+    func theWakeWordAloneArmsWhatHeSaysNext(_ call: String) {
+        var c = wakeWordCall()
+        let alone = c.heard(call, at: t0)
+        #expect(alone == .ignore)
+        let task = c.heard("open Spotify", at: t0 + 3)
+        #expect(task == .startNew("open Spotify"))
+        let sideTalk = c.heard("pass the salt", at: t0 + 4)
+        #expect(sideTalk == .ignore)
+    }
+
+    @Test func theWakeWordAloneIsForgottenAfterFiveSeconds() {
+        var c = wakeWordCall()
+        _ = c.heard("Stardive", at: t0)
+        let late = c.heard("open Spotify", at: t0 + 5.1)
+        #expect(late == .ignore)
+    }
+
+    @Test func aLongSentenceCountsFromWhenHeStartedIt() {
+        var c = wakeWordCall()
+        _ = c.heard("Stardive", spoken: spoken(0, 1), at: t0 + 1)
+        let task = c.heard("open Spotify and play something slow", spoken: spoken(4, 11), at: t0 + 11)
+        #expect(task == .startNew("open Spotify and play something slow"))
+    }
+
+    @Test func theWakeWordAgainAfterItselfIsNotPartOfTheRequest() {
+        var c = wakeWordCall()
+        _ = c.heard("Stardive", at: t0)
+        let task = c.heard("Stardive, open Spotify", at: t0 + 2)
+        #expect(task == .startNew("open Spotify"))
+    }
+
+    @Test func aStopOrTheEndOfTheCallForgetsTheWakeWord() {
+        var stopped = wakeWordCall()
+        _ = stopped.heard("Stardive", at: t0)
+        stopped.stopped(pointer: .zero, at: t0 + 1)
+        let afterStop = stopped.heard("open Spotify", at: t0 + 2)
+        #expect(afterStop == .ignore)
+
+        var ended = wakeWordCall()
+        _ = ended.heard("Stardive", at: t0)
+        _ = ended.endCall()
+        ended.startCall()
+        let nextCall = ended.heard("open Spotify", at: t0 + 2)
+        #expect(nextCall == .ignore)
+    }
+
+    @Test func aRequestCutOffAtTheLimitContinuesWithoutTheWakeWord() {
+        var c = wakeWordCall()
+        let first = c.heard("Stardive, write to Sam that", spoken: spoken(0, 25), at: t0 + 25)
+        #expect(first == .startNew("write to Sam that"))
+        let rest = c.heard("we land at nine", spoken: spoken(25.5, 28), at: t0 + 28)
+        #expect(rest == .followUp("we land at nine"))
+        let sideTalk = c.heard("pass the salt", spoken: spoken(29, 30), at: t0 + 30)
+        #expect(sideTalk == .ignore)
+    }
+
+    @Test func onlyACutOffRequestContinues() {
+        var whole = wakeWordCall()
+        _ = whole.heard("Stardive, open Spotify", spoken: spoken(0, 24.9), at: t0 + 24.9)
+        let afterWhole = whole.heard("pass the salt", spoken: spoken(25.5, 26), at: t0 + 26)
+        #expect(afterWhole == .ignore)
+
+        var sideTalk = wakeWordCall()
+        _ = sideTalk.heard("and then she said", spoken: spoken(0, 25), at: t0 + 25)
+        let moreSideTalk = sideTalk.heard("that it rained", spoken: spoken(25.5, 26), at: t0 + 26)
+        #expect(moreSideTalk == .ignore)
+    }
+
+    /// With a TV on, every utterance runs to the limit; one request mustn't let all of it through.
+    @Test func endlessNoiseAfterARequestIsCarriedOnlyOnce() {
+        var c = wakeWordCall()
+        _ = c.heard("Stardive, open Spotify and now the weather", spoken: spoken(0, 25), at: t0 + 25)
+        _ = c.heard("rain in the north", spoken: spoken(25.5, 50.5), at: t0 + 50.5)
+        let third = c.heard("sun in the south", spoken: spoken(51, 76), at: t0 + 76)
+        #expect(third == .ignore)
+    }
+
+    @Test func aFailedSendIsRetriedWithoutTheWakeWord() {
+        var c = wakeWordCall()
+        _ = c.heard("Stardive", at: t0)
+        _ = c.heard("open Spotify", at: t0 + 2)
+        c.sessionExited()
+        let retry = c.heard("open Spotify", isRetry: true, at: t0 + 3)
+        #expect(retry == .startNew("open Spotify"))
+    }
+
     @Test func withoutTheWakeWordTheCallStaysOpen() {
         var c = Conductor()
         c.startCall()
@@ -368,6 +475,22 @@ struct CallRobustnessTests {
         #expect(CallStatus.reconnecting.pausedText == "Reconnecting…")
         var s = CallStatus.reconnecting
         #expect(s.update(otherCall: false, dictating: false) == nil)
+    }
+}
+
+struct CallReconnectsTests {
+    @Test func aMicThatKeepsFailingIsGivenUpAfterFourReconnects() {
+        var reconnects = CallReconnects()
+        let numbers = (0..<6).map { _ in reconnects.next() }
+        #expect(numbers == [1, 2, 3, 4, nil, nil])
+    }
+
+    @Test func workingAgainStartsTheCountAfresh() {
+        var reconnects = CallReconnects()
+        for _ in 0..<3 { _ = reconnects.next() }
+        reconnects.healthy()
+        let numbers = (0..<5).map { _ in reconnects.next() }
+        #expect(numbers == [1, 2, 3, 4, nil])
     }
 }
 

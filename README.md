@@ -75,16 +75,17 @@ The MCP server runs as a child of Stardive.app, so the app's grants cover it.
 
 | Input | What happens |
 | --- | --- |
-| Hold right Option | Stardive listens. Let go to send what you said. |
+| Hold right Option | Stardive listens. Let go to send what you said. After 250 ms, a hold also stops what Claude is doing. |
 | Double-tap right Command | Starts or ends a hands-free call. Each tap must be the key alone. |
 | Esc, Esc (within 0.6 s), or "stop" said on its own ("stop", "oh stop", "stop it") | Stops the task. On a call, the call stays on. |
 | **Stop** in the panel or the menu | Stops the task. |
-| Speak while a task runs, or up to 3 minutes after it ends | Your words go to the same Claude session as a follow-up. |
+| Speak within 3 minutes after a task ends, or while one runs on a call | Your words go to the same Claude session as a follow-up. |
+| Click a reply bubble | Closes it. |
 
 Settings can move the talk key (right ⌥, ⌘ or ⌃, or F13 to F20) and the call key (right ⌘, ⌃ or ⇧, or off).
 
-Your own mouse and keys never stop or pause a task. Only Esc Esc, a spoken stop, or **Stop** ends it. Holding the talk
-key makes Claude's input wait while you speak. In password fields, macOS secure input hides Esc from Stardive: hold
+Your own mouse and keys never stop or pause a task. Only Esc Esc, a spoken stop, **Stop**, or holding
+the talk key for 250 ms ends it. In password fields, macOS secure input hides Esc from Stardive: hold
 the talk key and say "stop", or click **Stop**.
 
 **Shortcuts with the talk key.** A modifier talk key still works in shortcuts. Stardive starts listening only after the
@@ -93,7 +94,9 @@ the hold is dropped and the shortcut goes to your app. With Wispr Flow, your app
 
 ### Work alongside Claude
 
-Claude has its own pointer, labelled "Stardive", which glides to each point it acts on. Yours stays where it is for
+Claude has its own pointer, a galaxy-colored arrow that glides to each point it acts on. Clicks burst into stars, a
+right-click brings out a moon, scrolls throw shooting stars, and a drag leaves a constellation. With Reduce Motion on, it
+only glides and shows a ring. Yours stays where it is for
 most actions, so you can keep working in another window or on another monitor. For each action, Stardive tries the
 least intrusive way first:
 
@@ -110,7 +113,9 @@ A background click that shows no change on screen is not repeated, because it ma
 ### Replies and the panel
 
 Claude's replies show as a small bubble beside your pointer, sized to fit the whole reply. When Claude is working on
-another display, they show there, beside its last action. Each one goes after 10 seconds, when you speak, or 1.5 seconds after Claude's next action. Claude can also place a
+another display, they show there, beside its last action. Each one goes after 10 seconds, when you
+speak or click it, or 1.5 seconds after Claude's next action. If Claude can't be reached for 5 seconds, a bubble says
+"Provider unreachable." until it answers or gives up. Claude can also place a
 bubble next to something on screen, and circle, arrow or label things on a click-through drawing layer.
 
 The panel shows this run's chat: your words, Claude's full replies, and its steps (typed text is counted, not
@@ -124,7 +129,7 @@ take a few seconds with a Bluetooth headset. The call is one Claude session, tol
 meant for it. Say "end call" or "hang up", or tell Claude you're done.
 
 - **Wake word**, off by default. When on, Stardive acts only on what starts with "Stardive" ("hey Stardive",
-  "OK Stardive"). Stop and end-call phrases work without it.
+  "OK Stardive"), or what you say within 5 seconds of "Stardive" on its own. Stop and end-call phrases work without it.
 - **Auto-pause**, on by default. When another app is on a call, or you are dictating with Wispr Flow or macOS
   dictation, Stardive stops listening until it ends. A call means another app using the microphone. A call that was
   already on when you started Stardive's doesn't pause it.

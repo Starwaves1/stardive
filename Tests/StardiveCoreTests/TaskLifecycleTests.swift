@@ -76,6 +76,15 @@ struct UtteranceTests {
         }
     }
 
+    @Test func stopAddressedToStardiveStops() {
+        for text in ["Stardive, stop", "Hey Stardive, stop!", "Star dive, stop.", "ok Stardive, please stop", "Dive, stop", "Stop, Stardive."] {
+            #expect(Utterance.isStop(text), "\(text)")
+        }
+        for text in ["Stardive", "Hey Stardive", "Stardive, stop the music", "Stardive, open Notes"] {
+            #expect(!Utterance.isStop(text), "\(text)")
+        }
+    }
+
     /// Only the word stop stops. A misheard two-letter "No" (or wait, cancel, never mind) is not a stop.
     @Test func onlyTheWordStopStops() {
         for text in ["No", "No!", "no no", "Wait", "cancel", "Never mind.", "nevermind", "don't", "Don’t!", "Hi", "So.", "Oh",
@@ -100,6 +109,41 @@ struct ConductorTests {
         c.stopped(pointer: .zero, at: t0 + 1)
         #expect(c.lifecycle.phase == .stopped)
         #expect(c.replies.current?.bubble.text == "Stopped.")
+    }
+
+    @Test func stopByNameStopsATaskWithOrWithoutTheWakeWordSetting() {
+        for wakeWord in [false, true] {
+            var c = Conductor()
+            c.startCall()
+            c.requireWakeWord = wakeWord
+            _ = c.heard("Stardive, open safari", at: t0)
+            let stop = c.heard("Hey Stardive, stop", at: t0 + 1)
+            #expect(stop == .stop)
+        }
+    }
+
+    /// Words still being classified when the task is stopped or ended are dropped, not sent as a new task.
+    @Test func wordsHeardBeforeAStopDontOutliveIt() {
+        let ends: [(inout Conductor) -> Void] = [
+            { $0.stopped(pointer: .zero, at: Date(timeIntervalSince1970: 1_000_002)) },
+            { _ = $0.endCall() },
+        ]
+        for end in ends {
+            var c = Conductor()
+            c.startCall()
+            _ = c.heard("check my mail", at: t0)
+            c.ask(for: .claudeCode, reason: "x", at: t0 + 1)
+            let task = c.taskNumber
+            #expect(c.mayRetry(sentIn: task))
+            end(&c)
+            #expect(!c.mayRetry(sentIn: task))
+        }
+        var answered = Conductor()
+        _ = answered.heard("check my mail", at: t0)
+        answered.ask(for: .claudeCode, reason: "x", at: t0 + 1)
+        let task = answered.taskNumber
+        _ = answered.answerConnector(.no)
+        #expect(answered.mayRetry(sentIn: task))
     }
 }
 
@@ -228,6 +272,77 @@ struct RobustnessTests {
         #expect(c.replies.current == nil)
         c.checkStall(pointer: .zero, at: t0 + 181)
         #expect(c.replies.current?.bubble.text == Conductor.stallNotice)
+    }
+
+    /// claude's own line, as captured from a claude that can't connect.
+    @Test func aRetryLineIsRead() {
+        let line = #"{"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"retry_delay_ms":1240,"error_status":null,"error":"unknown"}"#
+        #expect(StreamJSON.events(fromLine: line) == [.retrying(attempt: 2, status: nil)])
+        #expect(StreamJSON.events(fromLine: line.replacing("null", with: "529")) == [.retrying(attempt: 2, status: 529)])
+    }
+
+    @Test func anUnreachableProviderSaysSoAfterFiveSecondsUntilItAnswers() {
+        var c = Conductor()
+        _ = c.heard("open safari", at: t0)
+        c.retrying(status: nil, pointer: .zero, at: t0 + 1)
+        c.checkUnreachable(pointer: .zero, at: t0 + 5.9)
+        #expect(c.replies.current == nil)
+        c.checkUnreachable(pointer: .zero, at: t0 + 6)
+        let shown = c.replies.current?.bubble
+        #expect(shown?.text == "Provider unreachable.")
+        c.retrying(status: nil, pointer: CGPoint(x: 500, y: 500), at: t0 + 60)
+        #expect(c.replies.current?.bubble == shown)
+        c.replies.expire(at: t0 + 120)
+        c.checkStall(pointer: .zero, at: t0 + 120)
+        #expect(c.replies.current?.bubble == shown)
+        c.activity(at: t0 + 121)
+        #expect(c.replies.current == nil)
+        #expect(c.failure("Real error") == "Real error")
+        c.checkUnreachable(pointer: .zero, at: t0 + 130)
+        #expect(c.replies.current == nil)
+    }
+
+    @Test func aShortHiccupIsNeverMentioned() {
+        var c = Conductor()
+        _ = c.heard("open safari", at: t0)
+        c.retrying(status: 529, pointer: .zero, at: t0 + 1)
+        c.activity(at: t0 + 3)
+        c.checkUnreachable(pointer: .zero, at: t0 + 6)
+        #expect(c.replies.current == nil)
+    }
+
+    @Test func closingTheUnreachableBubbleKeepsItClosedUntilClaudeGivesUp() {
+        var c = Conductor()
+        _ = c.heard("open safari", at: t0)
+        c.retrying(status: nil, pointer: .zero, at: t0)
+        c.checkUnreachable(pointer: .zero, at: t0 + 5)
+        c.replies.clear()
+        c.retrying(status: nil, pointer: .zero, at: t0 + 20)
+        #expect(c.replies.current == nil)
+        _ = c.finished(c.failure("API Error: Connection error."), pointer: .zero, at: t0 + 180)
+        #expect(c.replies.current?.bubble.text == Conductor.unreachable)
+        c.activity(at: t0 + 181)
+        #expect(c.replies.current?.bubble.text == Conductor.unreachable)
+    }
+
+    /// The lines of a claude that gives up, in order: its error comes as a message, then again as the result.
+    @Test func claudesOwnErrorTextIsNotAReply() {
+        let error = "API Error: Connection refused (ECONNREFUSED)"
+        let message = #"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"\#(error)"}]}}"#
+        let result = #"{"type":"result","subtype":"success","is_error":true,"result":"\#(error)","num_turns":1,"duration_ms":5}"#
+        #expect(StreamJSON.events(fromLine: message).isEmpty)
+        #expect(StreamJSON.events(fromLine: result) == [.finished(isError: true, result: error, turns: 1, durationMs: 5)])
+    }
+
+    @Test func aLimitKeepsClaudesOwnWordsAndStopClearsTheOutage() {
+        var c = Conductor()
+        _ = c.heard("open safari", at: t0)
+        c.retrying(status: 429, pointer: .zero, at: t0)
+        c.checkUnreachable(pointer: .zero, at: t0 + 5)
+        #expect(c.replies.current?.bubble.text == Conductor.unreachable)
+        #expect(c.failure("You've hit your limit") == "You've hit your limit")
+        c.stopped(pointer: .zero, at: t0 + 6)
+        #expect(c.replies.current?.bubble.text == "Stopped.")
     }
 
     @Test func noStallWhileWaitingForHim() {

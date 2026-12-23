@@ -61,6 +61,7 @@ public struct Conductor: Sendable {
         keepOffer = nil
         toolsRunning = 0
         stepSince = nil
+        endOutage()
     }
 
     /// The user's click on the request, or nil if none is waiting.
@@ -82,6 +83,16 @@ public struct Conductor: Sendable {
     public private(set) var onCall = false
     /// On calls, everything the user says needs "Stardive, …" first: new tasks and follow-ups alike.
     public var requireWakeWord = false
+    /// After the wake word alone, or a request cut off at `UtteranceSegmenter.maxLength`, what the user starts saying within
+    /// this long needs no wake word.
+    public static let wakeGrace: TimeInterval = 5
+    private struct WakePass: Sendable {
+        let until: Date
+        /// Carried over a cut-off. It isn't carried again: with a TV on every utterance is cut off, and all of it would
+        /// reach Claude.
+        let isCarried: Bool
+    }
+    private var wakePass: WakePass?
     /// A Claude Code subtask is working: it isn't stuck however long it runs (Esc Esc and Stop still stop it).
     public var subtaskRunning = false
     /// A session started before the call hasn't been told it's on one.
@@ -108,6 +119,7 @@ public struct Conductor: Sendable {
     public static let stallNotice = "Seems stuck. Esc Esc to stop."
     public static let workingNotice = "working…"
     public static let progressDelay: TimeInterval = 1.5
+    private var outage: Outage?
     private var toolsRunning = 0
     private var stepSince: Date?
 
@@ -121,15 +133,18 @@ public struct Conductor: Sendable {
         (Utterance.isStop(text) && !Utterance.isNo(text)) || (onCall && Utterance.isEndCall(text))
     }
 
-    /// What finished speech does. A bare stop never waits for Claude.
-    public mutating func heard(_ text: String, at now: Date) -> Speech {
+    /// What finished speech does. A bare stop never waits for Claude. `spoken` is when the user said it, on a call.
+    /// `isRetry`: these words were accepted once and their send failed, so they need no wake word.
+    public mutating func heard(_ text: String, spoken: DateInterval? = nil, isRetry: Bool = false, at now: Date) -> Speech {
         if onCall, Utterance.isEndCall(text) { return .endCall }
         if Utterance.isStop(text) { return .stop }
         if lifecycle.destination(at: now) == .startNew, Utterance.isBareAnswer(text) { return onCall ? .ignore : .bareAnswer }
         var text = text
         if onCall, requireWakeWord {
-            guard let rest = Utterance.afterWakeWord(text) else { return .ignore }
-            text = rest
+            let spoken = spoken ?? DateInterval(start: now, duration: 0)
+            guard let request = isRetry ? Utterance.afterWakeWord(text) ?? text : wakeWordRequest(text, spoken: spoken)
+            else { return .ignore }
+            text = request
         }
         replies.userAnswered()
         noteActivity(at: now)
@@ -150,6 +165,23 @@ public struct Conductor: Sendable {
         }
     }
 
+    /// What the user asked, if the user said the wake word or didn't need to; nil for side talk and for the wake word alone.
+    private mutating func wakeWordRequest(_ text: String, spoken: DateInterval) -> String? {
+        let pass = wakePass.flatMap { spoken.start <= $0.until ? $0 : nil }
+        wakePass = nil
+        let until = spoken.end + Self.wakeGrace
+        if Utterance.isWakeWordAlone(text) {
+            wakePass = WakePass(until: until, isCarried: false)
+            return nil
+        }
+        let named = Utterance.afterWakeWord(text)
+        guard let request = named ?? (pass == nil ? nil : text) else { return nil }
+        if spoken.duration >= UtteranceSegmenter.maxLength, named != nil || pass?.isCarried == false {
+            wakePass = WakePass(until: until, isCarried: true)
+        }
+        return request
+    }
+
     public mutating func startCall() {
         guard !onCall else { return }
         onCall = true
@@ -161,6 +193,7 @@ public struct Conductor: Sendable {
     public mutating func endCall() -> Bool {
         guard onCall else { return false }
         onCall = false
+        wakePass = nil
         briefingOwed = false
         lifecycle.replyWindow = Self.normalReplyWindow
         let hadSession = lifecycle.isActive
@@ -187,8 +220,16 @@ public struct Conductor: Sendable {
         return .clearScreen
     }
 
+    /// Holding the talk key stops Claude mid-action, like Esc Esc. Not while a bubble waits for the user's answer, which the hold may
+    /// be, nor once Claude has replied: the hold may be the user's follow-up, and stopping would lose the conversation.
+    public var shouldStopOnTalkKey: Bool {
+        guard pendingConnector == nil, keepOffer == nil else { return false }
+        return subtaskRunning || (lifecycle.phase == .working && !lifecycle.resultPending)
+    }
+
     public mutating func stopped(pointer: CGPoint, at now: Date) {
         taskNumber += 1
+        wakePass = nil
         lifecycle.stop()
         clearRequests()
         replies.sessionEnded()
@@ -197,11 +238,12 @@ public struct Conductor: Sendable {
 
     public mutating func finished(_ result: String, pointer: CGPoint, at now: Date) -> Int? {
         lifecycle.taskFinished(at: now)
+        outage = nil
         return replies.finish(result, pointer: pointer, at: now)
     }
 
     /// Why an input tool must fail now instead of acting: a request waiting for the user's answer. The user's own mouse and keys never
-    /// hold or stop Claude; only Esc Esc, a spoken stop, Stop, or holding the talk key (which pauses input while the user speaks).
+    /// hold or stop Claude; only Esc Esc, a spoken stop, Stop, or holding the talk key (`shouldStopOnTalkKey`).
     public func inputHold() -> String? {
         pendingConnector != nil ? "waiting for the user's answer" : nil
     }
@@ -247,11 +289,50 @@ public struct Conductor: Sendable {
         grants.activity(at: now)
         lastActivity = now
         stallShown = false
+        endOutage()
+    }
+
+    /// claude is trying again to get an answer. Once that has gone on for `unreachableAfter`, the user sees why it's quiet.
+    public mutating func retrying(status: Int?, pointer: CGPoint, at now: Date) {
+        guard lifecycle.phase == .working else { return }
+        outage = Outage(since: outage?.since ?? now, status: status, shown: outage?.shown ?? false)
+        checkUnreachable(pointer: pointer, at: now)
+    }
+
+    /// Shown once per outage, so closing the bubble keeps it closed.
+    public mutating func checkUnreachable(pointer: CGPoint, at now: Date) {
+        guard let outage, now.timeIntervalSince(outage.since) >= Self.unreachableAfter else { return }
+        if !outage.shown || replies.current?.source == Self.unreachable {
+            replies.unreachable(Self.unreachable, pointer: pointer, at: now)
+        }
+        self.outage?.shown = true
+    }
+
+    private struct Outage: Sendable, Equatable {
+        let since: Date
+        /// The last HTTP status; nil when nothing answered.
+        let status: Int?
+        var shown: Bool
+    }
+
+    public static let unreachableAfter: TimeInterval = 5
+    public static let unreachable = "Provider unreachable."
+
+    /// What a failed turn says: claude's own words, such as a usage limit, unless there are none or nothing answered.
+    public func failure(_ result: String) -> String {
+        if let outage, outage.status == nil { return Self.unreachable }
+        return result.isEmpty ? "Something went wrong." : result
+    }
+
+    private mutating func endOutage() {
+        guard outage != nil else { return }
+        if replies.current?.source == Self.unreachable { replies.clear() }
+        outage = nil
     }
 
     /// A working task with nothing from Claude for `stallLimit` says so once.
     public mutating func checkStall(pointer: CGPoint, at now: Date) {
-        guard lifecycle.phase == .working, !subtaskRunning, !stallShown, let last = lastActivity, now.timeIntervalSince(last) >= Self.stallLimit else { return }
+        guard lifecycle.phase == .working, !subtaskRunning, !stallShown, outage == nil, let last = lastActivity, now.timeIntervalSince(last) >= Self.stallLimit else { return }
         stallShown = true
         replies.say(Bubble(Self.stallNotice), pointer: pointer, at: now)
     }
@@ -273,6 +354,15 @@ public struct Conductor: Sendable {
         clearRequests()
         replies.sessionEnded()
         return true
+    }
+}
+
+extension Utterance {
+    /// Only the user's call to Stardive: "Stardive", "Hey Star Dive", "Stardive? Stardive!".
+    static func isWakeWordAlone(_ text: String) -> Bool {
+        let words = words(text)
+        return ["stardive", "dive"].contains(words.last)
+            && words.allSatisfy { ["hey", "ok", "okay", "star", "stardive", "dive"].contains($0) }
     }
 }
 

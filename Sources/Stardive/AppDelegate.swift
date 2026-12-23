@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         drawingWindows = DrawingWindows()
         replyWindow = ReplyWindow()
+        replyWindow.onClick = { [weak self] in self?.controller.closeReply() }
         callPill = CallPillWindow()
         controller = Controller(options: options, drawings: DrawingOverlay { [weak self] in self?.drawingWindows.show($0) })
         panel = StardivePanel(content: PanelView(controller: controller, theme: theme))

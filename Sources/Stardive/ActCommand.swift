@@ -17,12 +17,14 @@ enum ActCommand {
                                 stateFile: env["STARDIVE_FAKE_STATE"].map(URL.init(fileURLWithPath:)))
             } ?? LiveDesktop(stardivePID: env["STARDIVE_OWNER"].flatMap { pid_t($0) })
             let overlay = SocketOverlay(path: env["STARDIVE_OVERLAY"] ?? OverlaySocket.defaultPath)
-            let tools = StardiveTools(desktop: desktop, overlay: overlay, seen: SeenFrames(url: ActKit.scratch.appending(path: "seen.json")),
+            try FileManager.default.createDirectory(at: ActKit.scratch, withIntermediateDirectories: true)
+            let seen = SeenFrames(url: ActKit.scratch.appending(path: "seen.json"))
+            let tools = StardiveTools(desktop: desktop, overlay: overlay, seen: seen,
                                   memory: nil, log: { _ in })
             switch tool {
-            case "screenshot": print(json(try await screenshot(desktop)))
-            case "pixel": print(json(try await pixel(desktop, args)))
-            case "find_text": print(json(try await findText(desktop, args)))
+            case "screenshot": print(json(try await screenshot(desktop, seen)))
+            case "pixel": print(json(try await pixel(desktop, seen, args)))
+            case "find_text": print(json(try await findText(desktop, seen, args)))
             default:
                 let out = await tools.call(tool, args)
                 let text = out.content.first?["text"]?.string ?? ""
@@ -36,16 +38,18 @@ enum ActCommand {
         }
     }
 
-    private static func shot(_ desktop: any Desktop) async throws -> (Screenshot, CGImage) {
-        let shot = try await desktop.screenshot(display: try await desktop.defaultDisplay().id)
+    /// The default display, recorded in `seen`: a click after it means coordinates read from this screenshot.
+    private static func shot(_ desktop: any Desktop, _ seen: SeenFrames) async throws -> (Screenshot, CGImage) {
+        let display = try await desktop.defaultDisplay().id
+        let shot = try await desktop.screenshot(display: display)
         guard let source = CGImageSourceCreateWithData(shot.jpeg as CFData, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
         else { throw DesktopError("cannot decode the screenshot") }
+        seen.remember(shot.signature, display: display)
         return (shot, image)
     }
 
-    private static func screenshot(_ desktop: any Desktop) async throws -> [String: JSONValue] {
-        let (shot, _) = try await shot(desktop)
-        try FileManager.default.createDirectory(at: ActKit.scratch, withIntermediateDirectories: true)
+    private static func screenshot(_ desktop: any Desktop, _ seen: SeenFrames) async throws -> [String: JSONValue] {
+        let (shot, _) = try await shot(desktop, seen)
         let file = ActKit.scratch.appending(path: "shot-\(Int(Date().timeIntervalSince1970 * 1000)).jpg")
         try shot.jpeg.write(to: file)
         let g = shot.geometry
@@ -53,9 +57,9 @@ enum ActCommand {
                 "points_per_pixel": .number(1 / g.scale)]
     }
 
-    private static func pixel(_ desktop: any Desktop, _ args: [String: JSONValue]) async throws -> [String: JSONValue] {
+    private static func pixel(_ desktop: any Desktop, _ seen: SeenFrames, _ args: [String: JSONValue]) async throws -> [String: JSONValue] {
         guard let x = args["x"]?.double, let y = args["y"]?.double else { throw DesktopError("pixel takes x y") }
-        let (_, image) = try await shot(desktop)
+        let (_, image) = try await shot(desktop, seen)
         guard x >= 0, y >= 0, Int(x) < image.width, Int(y) < image.height else { throw DesktopError("(\(Int(x)), \(Int(y))) is outside the screenshot") }
         var rgba = [UInt8](repeating: 0, count: 4)
         let drawn = rgba.withUnsafeMutableBytes { buffer -> Bool in
@@ -69,9 +73,9 @@ enum ActCommand {
         return ["ok": .bool(true), "rgb": .array(rgba.prefix(3).map { .number(Double($0)) })]
     }
 
-    private static func findText(_ desktop: any Desktop, _ args: [String: JSONValue]) async throws -> [String: JSONValue] {
+    private static func findText(_ desktop: any Desktop, _ seen: SeenFrames, _ args: [String: JSONValue]) async throws -> [String: JSONValue] {
         guard let query = args["text"]?.string?.lowercased(), !query.isEmpty else { throw DesktopError("find_text takes text") }
-        let (_, image) = try await shot(desktop)
+        let (_, image) = try await shot(desktop, seen)
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         try VNImageRequestHandler(cgImage: image).perform([request])

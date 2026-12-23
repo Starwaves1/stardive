@@ -11,6 +11,8 @@ public enum AgentEvent: Sendable, Equatable {
     case usage(JSONValue)
     /// claude's id for this conversation, from its init line; `--resume` takes it.
     case session(String)
+    /// claude couldn't get an answer from the API and will try again. `status` is the HTTP status, nil when nothing answered.
+    case retrying(attempt: Int, status: Int?)
 }
 
 /// Fast mode as claude reports it on its init and `result` lines (`fast_mode_state`, `fast_mode_disabled_reason`).
@@ -56,6 +58,11 @@ public enum StreamJSON {
                 tools: msg["tools"]?.array?.compactMap(\.string) ?? [],
                 mcpServers: servers
             )]
+        case "system" where msg["subtype"]?.string == "api_retry":
+            return [.retrying(attempt: msg["attempt"]?.int ?? 1, status: msg["error_status"]?.int)]
+        // claude's own error text ("API Error: …"), not Claude's; the `result` line right after repeats it.
+        case "assistant" where msg["message"]?["model"]?.string == "<synthetic>":
+            return []
         case "assistant":
             return contentBlocks(msg).compactMap { block in
                 switch block["type"]?.string {

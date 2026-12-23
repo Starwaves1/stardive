@@ -39,6 +39,14 @@ public struct TalkKeyTracker: Sendable, Equatable {
 
     public init() {}
 
+    /// How long the talk key must be down, from the key-down itself, before it stops what Claude is doing.
+    public static let stopHold: Duration = .milliseconds(250)
+
+    /// What is left of `stopHold` when the hold begins: a modifier talk key has already waited out `chordGrace`.
+    public static func stopHoldDelay(for talkKey: TalkKey, chordGrace: Duration) -> Duration {
+        max(.zero, stopHold - (talkKey.modifier == nil ? .zero : chordGrace))
+    }
+
     /// A down or up edge of `talkKey` (`TalkKey.edge`), stamped with the event's timestamp; `flags` is the event's
     /// `modifierFlags`, telling which other modifiers were already down.
     public mutating func feed(_ edge: TalkKey.Edge, at timestamp: TimeInterval, flags: UInt = 0, talkKey: TalkKey) -> Action {

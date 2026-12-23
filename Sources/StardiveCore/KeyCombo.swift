@@ -24,6 +24,19 @@ public struct KeyCombo: Sendable, Equatable {
         }
     }
 
+    /// ⌘T or ⌘L: in a browser, the next typing is meant for the address bar.
+    var opensAddressBar: Bool {
+        flags == .maskCommand && [Self.keyCodes["t"], Self.keyCodes["l"]].contains(keyCode)
+    }
+
+    /// ⌘N, ⌘T, ⌘W, ⌘O, ⌘` or ⌘, (⇧ and ⌥ versions too): another window of the app usually takes focus a moment later.
+    var changesWindow: Bool {
+        flags.contains(.maskCommand) && ["n", "t", "w", "o", "`", ","].contains { Self.keyCodes[$0] == keyCode }
+    }
+
+    /// Return or the keypad's enter: may navigate or open something, which makes some apps come forward by themselves.
+    public var isReturn: Bool { [36, 76].contains(keyCode) }
+
     /// Parses combos like "cmd+s", "cmd+shift+t", "return", "esc", "f5", "left".
     public static func parse(_ text: String) throws(ParseError) -> KeyCombo {
         let parts = text.lowercased()

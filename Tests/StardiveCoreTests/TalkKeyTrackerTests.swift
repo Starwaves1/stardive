@@ -29,6 +29,20 @@ struct TalkKeyTrackerTests {
         return t
     }
 
+    @Test(arguments: [TalkKey.rightOption, .rightCommand, .rightControl])
+    func aModifierHoldStopsClaude250msAfterKeyDown(key: TalkKey) {
+        let delay = TalkKeyTracker.stopHoldDelay(for: key, chordGrace: .milliseconds(150))
+        #expect(delay == .milliseconds(100))
+    }
+
+    @Test(arguments: [TalkKey.f13, .f20]) func aFunctionKeyHoldWaitsTheWhole250ms(key: TalkKey) {
+        #expect(TalkKeyTracker.stopHoldDelay(for: key, chordGrace: .milliseconds(150)) == .milliseconds(250))
+    }
+
+    @Test func aGraceLongerThanTheStopHoldLeavesNoDelay() {
+        #expect(TalkKeyTracker.stopHoldDelay(for: option, chordGrace: .milliseconds(400)) == .zero)
+    }
+
     @Test func aModifierHoldArmsThenBeginsAfterTheGraceAndEnds() {
         var t = TalkKeyTracker()
         let r1 = t.feed(edge(option, .flagsChanged, flags: optionHeld), at: 1, flags: optionHeld, talkKey: option)

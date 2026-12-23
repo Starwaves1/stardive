@@ -6,6 +6,10 @@ import AVFoundation
 enum MicEngine {
     private static let queue = DispatchQueue(label: "dev.stardive.app.mic", qos: .userInitiated)
 
+    struct NoInput: Error, CustomStringConvertible {
+        var description: String { "No microphone is available." }
+    }
+
     /// One open microphone. Its engine is touched only on the mic queue.
     final class Lease: @unchecked Sendable {
         fileprivate let engine: AVAudioEngine
@@ -29,7 +33,12 @@ enum MicEngine {
             queue.async {
                 let engine = AVAudioEngine()
                 let input = engine.inputNode
-                input.installTap(onBus: 0, bufferSize: 1024, format: input.outputFormat(forBus: 0), block: tap)
+                // With no input device the formats are 0 Hz or 0 channels, and installTap raises an Objective-C exception
+                // that Swift can't catch.
+                guard [input.inputFormat(forBus: 0), input.outputFormat(forBus: 0)].allSatisfy({ $0.sampleRate > 0 && $0.channelCount > 0 }) else {
+                    return continuation.resume(throwing: NoInput())
+                }
+                input.installTap(onBus: 0, bufferSize: 1024, format: nil, block: tap)
                 engine.prepare()
                 do {
                     try engine.start()

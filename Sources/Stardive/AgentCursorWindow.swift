@@ -1,18 +1,19 @@
 import AppKit
 import StardiveCore
 
-/// Claude's own pointer: a small click-through window that glides to each point Claude acts on, ripples when it clicks,
-/// scrolls or grabs, and fades after `CursorGlide.idleFade` quiet. The user's pointer stays the user's. Left out of Claude's screenshots
-/// by title, like the reply bubble, and out of the settle stream with the rest of the Stardive app.
+/// Claude's own pointer (`CursorGalaxy`) in a small click-through window: it glides to each point Claude acts on, throws
+/// stardust for what it did there, and fades after `CursorGlide.idleFade` quiet. The user's pointer stays the user's. Left out of
+/// Claude's screenshots by title, like the reply bubble, and out of the settle stream with the rest of the Stardive app.
 @MainActor
 final class AgentCursorWindow {
     private let window = OverlayWindow.make(frame: .zero, title: Replies.cursorTitle)
-    private let view = AgentCursorView(frame: NSRect(origin: .zero, size: AgentCursorView.size))
-    private var glide: CursorGlide?
-    private var arrival: CursorAction?
+    private let view = AgentCursorView()
     private var ticker: Timer?
     private var idle: Timer?
     private var shown = false
+    private var beat = 0
+    /// Whether the window still covers the last glide and its trail, not just the resting pointer.
+    private var wide = false
 
     init() {
         window.contentView = view
@@ -21,17 +22,23 @@ final class AgentCursorWindow {
 
     func move(to point: CGPoint, action: CursorAction?) {
         let now = ProcessInfo.processInfo.systemUptime
-        let from = shown ? (glide?.position(at: now) ?? view.tip) : point
-        glide = CursorGlide(from: from, to: point, start: now)
-        arrival = action
-        view.tint = ThemeNow.theme.accent(for: NSScreen.displayID(holding: CGRect(origin: point, size: CGSize(width: 1, height: 1))))
-        place(from)
+        let from = shown ? view.galaxy.glide.position(at: now) : nil
+        view.galaxy.calm = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        view.galaxy.move(from: from, to: point, action: action, at: now)
+        wide = true
+        cover([from ?? point, point])
         if !shown {
             shown = true
             window.orderFrontRegardless()
             NSAnimationContext.runAnimationGroup { $0.duration = 0.12; window.animator().alphaValue = 1 }
         }
-        tick()
+        if ticker == nil {
+            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.tick() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            ticker = timer
+        }
         idle?.invalidate()
         idle = Timer.scheduledTimer(withTimeInterval: CursorGlide.idleFade, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.hide() }
@@ -40,127 +47,110 @@ final class AgentCursorWindow {
 
     func hide() {
         idle?.invalidate()
-        ticker?.invalidate()
-        (idle, ticker, glide, arrival) = (nil, nil, nil, nil)
+        idle = nil
         guard shown else { return }
         shown = false
-        NSAnimationContext.runAnimationGroup({ $0.duration = 0.25; window.animator().alphaValue = 0 }) { [weak self] in
+        NSAnimationContext.runAnimationGroup({ $0.duration = 0.3; window.animator().alphaValue = 0 }) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, !self.shown else { return }
+                self.ticker?.invalidate()
+                self.ticker = nil
                 self.window.orderOut(nil)
-                self.view.ripple = nil
             }
         }
     }
 
-    /// Advances the glide and the ripple; runs at display rate only while one of them moves.
+    /// Every beat while something flies; every third while it only twinkles.
     private func tick() {
-        let now = ProcessInfo.processInfo.systemUptime
-        if let glide {
-            place(glide.position(at: now))
-            if glide.isDone(at: now) {
-                self.glide = nil
-                if arrival?.ripples == true { view.ripple = now }
-                arrival = nil
-            }
+        beat += 1
+        let busy = ProcessInfo.processInfo.systemUptime < view.galaxy.busyUntil
+        if !busy, wide {
+            wide = false
+            cover([view.galaxy.tip])
         }
-        if let ripple = view.ripple, now - ripple >= AgentCursorView.rippleDuration { view.ripple = nil }
-        view.now = now
-        let moving = glide != nil || view.ripple != nil
-        if moving, ticker == nil {
-            let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.tick() }
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            ticker = timer
-        } else if !moving {
-            ticker?.invalidate()
-            ticker = nil
-        }
+        if busy || beat % 3 == 0 { view.needsDisplay = true }
     }
 
-    private func place(_ tip: CGPoint) {
-        view.tip = tip
-        let o = AgentCursorView.tipOffset
-        let frame = CGRect(origin: CGPoint(x: tip.x - o.x, y: tip.y - o.y), size: AgentCursorView.size)
-        window.setFrame(NSScreen.cocoaRect(frame), display: false)
+    /// Fits the window around `points` and what flies from them, on the display it ends on.
+    private func cover(_ points: [CGPoint]) {
+        guard let end = points.last else { return }
+        var area = CGRect(origin: end, size: .zero)
+        for p in points { area = area.union(CGRect(origin: p, size: .zero)) }
+        area = area.insetBy(dx: -CursorGalaxy.reach, dy: -CursorGalaxy.reach).integral
+        if let display = NSScreen.screens.map(\.displayBounds).first(where: { $0.contains(end) }) { area = area.intersection(display) }
+        view.origin = area.origin
+        window.setFrame(NSScreen.cocoaRect(area), display: true)
     }
 }
 
-/// The pointer in Stardive's accent with a white outline and soft shadow, a "Stardive" pill below-right of its tip, and
-/// a ring that spreads from the tip on arrival.
 final class AgentCursorView: NSView {
-    /// Room for the ripple above and left of the tip, and for the pill below and right of it.
-    static let size = CGSize(width: 160, height: 90)
-    static let tipOffset = CGPoint(x: 30, y: 30)
-    static let rippleDuration: TimeInterval = 0.45
-
-    var tint = RGBA(0.04, 0.52, 1) { didSet { needsDisplay = true } }
-    /// Where the tip is, in global top-left points.
-    var tip = CGPoint.zero
-    /// When the current ripple began (system uptime), if one is spreading.
-    var ripple: TimeInterval? { didSet { needsDisplay = true } }
-    var now: TimeInterval = 0 { didSet { if ripple != nil { needsDisplay = true } } }
+    var galaxy = CursorGalaxy()
+    /// The view's top left, in global top-left points.
+    var origin = CGPoint.zero { didSet { needsDisplay = true } }
 
     override var isFlipped: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let o = Self.tipOffset
-        if let ripple {
-            let p = min(max((now - ripple) / Self.rippleDuration, 0), 1)
-            let eased = 1 - pow(1 - p, 2)
-            let radius = 5 + 21 * eased
-            let ring = CGRect(x: o.x - radius, y: o.y - radius, width: radius * 2, height: radius * 2)
-            ctx.setStrokeColor(tint.with(alpha: 0.9 * (1 - p)).cgColor)
-            ctx.setFillColor(tint.with(alpha: 0.18 * (1 - p)).cgColor)
-            ctx.setLineWidth(2.5)
-            ctx.fillEllipse(in: ring)
-            ctx.strokeEllipse(in: ring)
+        galaxy.draw(ctx, origin: origin, at: ProcessInfo.processInfo.systemUptime)
+    }
+}
+
+/// `Stardive cursor-tour`: Claude's pointer does one of everything on the main display. With a folder, it writes the same
+/// tour there as 30 fps PNG frames, over dark above and light below, and shows nothing.
+enum CursorTourCommand {
+    private static let steps: [(x: Double, y: Double, action: CursorAction, wait: TimeInterval)] = [
+        (70, 90, .move, 0.7), (250, 80, .click, 1.2), (440, 110, .doubleClick, 1.2), (560, 70, .rightClick, 1.2),
+        (330, 95, .scrollDown, 1.0), (330, 95, .scrollRight, 1.0), (90, 70, .dragStart, 0.8), (500, 115, .dragEnd, 1.7),
+    ]
+
+    @MainActor
+    static func run(_ args: [String]) {
+        if let dir = args.first { return write(to: URL(fileURLWithPath: dir)) }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let cursor = AgentCursorWindow()
+        let screen = CGDisplayBounds(CGMainDisplayID())
+        var delay = 0.2
+        for step in steps {
+            let point = CGPoint(x: screen.midX - 320 + step.x, y: screen.midY - 90 + step.y)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { cursor.move(to: point, action: step.action) } }
+            delay += step.wait
         }
-        drawPointer(ctx, at: o)
-        drawBadge(at: CGPoint(x: o.x + 13, y: o.y + 23))
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { cursor.hide() } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.5) {
+            print(String(format: "cpu %.2f s over %.1f s", Double(clock()) / Double(CLOCKS_PER_SEC), delay))
+            exit(0)
+        }
+        app.run()
     }
 
-    private func drawPointer(_ ctx: CGContext, at tip: CGPoint) {
-        let offsets: [(CGFloat, CGFloat)] = [(0, 0), (0, 21), (5.2, 16.2), (8.8, 24.2), (12.4, 22.6), (8.9, 14.8), (15.6, 14.8)]
-        let outline = offsets.map { CGPoint(x: tip.x + $0.0, y: tip.y + $0.1) }
-        let path = CGMutablePath()
-        path.addLines(between: outline)
-        path.closeSubpath()
-        ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: -1.5), blur: 3.5, color: CGColor(gray: 0, alpha: 0.45))
-        ctx.addPath(path)
-        ctx.setFillColor(tint.with(alpha: 1).cgColor)
-        ctx.fillPath()
-        ctx.restoreGState()
-        ctx.addPath(path)
-        ctx.setStrokeColor(.white)
-        ctx.setLineWidth(1.6)
-        ctx.setLineJoin(.round)
-        ctx.strokePath()
-    }
-
-    private func drawBadge(at origin: CGPoint) {
-        let text = NSAttributedString(string: "Stardive", attributes: [
-            .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
-            .foregroundColor: tint.isDark ? NSColor.white : NSColor.black,
-        ])
-        let size = text.size()
-        let pill = CGRect(x: origin.x, y: origin.y, width: size.width + 14, height: 17)
-        let shape = NSBezierPath(roundedRect: pill, xRadius: 8.5, yRadius: 8.5)
-        NSGraphicsContext.saveGraphicsState()
-        let shadow = NSShadow()
-        shadow.shadowOffset = NSSize(width: 0, height: -1)
-        shadow.shadowBlurRadius = 3
-        shadow.shadowColor = NSColor(white: 0, alpha: 0.35)
-        shadow.set()
-        NSColor(cgColor: tint.with(alpha: 1).cgColor)?.setFill()
-        shape.fill()
-        NSGraphicsContext.restoreGraphicsState()
-        NSColor.white.withAlphaComponent(0.9).setStroke()
-        shape.lineWidth = 1
-        shape.stroke()
-        text.draw(at: CGPoint(x: pill.minX + 7, y: pill.midY - size.height / 2))
+    @MainActor
+    private static func write(to dir: URL) {
+        let size = CGSize(width: 640, height: 360), scale = 2.0
+        var galaxy = CursorGalaxy(), next = 0, due = 1.0, at: CGPoint?
+        let end = 1 + steps.map(\.wait).reduce(0, +)
+        for frame in 0..<Int((end - 1) * 30) {
+            let t = 1 + Double(frame) / 30
+            while next < steps.count, t >= due {
+                let to = CGPoint(x: steps[next].x, y: steps[next].y)
+                galaxy.move(from: at, to: to, action: steps[next].action, at: due)
+                (at, due, next) = (to, due + steps[next].wait, next + 1)
+            }
+            guard let ctx = CGContext(data: nil, width: Int(size.width * scale), height: Int(size.height * scale), bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+            ctx.translateBy(x: 0, y: size.height * scale)
+            ctx.scaleBy(x: scale, y: -scale)
+            for (top, gray) in [(0.0, 0.09), (180.0, 0.97)] {
+                ctx.saveGState()
+                ctx.clip(to: CGRect(x: 0, y: top, width: size.width, height: 180))
+                ctx.setFillColor(CGColor(gray: gray, alpha: 1))
+                ctx.fill(CGRect(origin: .zero, size: size))
+                galaxy.draw(ctx, origin: CGPoint(x: 0, y: -top), at: t)
+                ctx.restoreGState()
+            }
+            guard let image = ctx.makeImage(), let png = try? OverlayRenderer.png(image) else { continue }
+            try? png.write(to: dir.appending(path: String(format: "%04d.png", frame)))
+        }
     }
 }

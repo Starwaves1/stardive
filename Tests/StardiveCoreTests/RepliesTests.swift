@@ -160,6 +160,47 @@ struct BubbleLayoutTests {
         #expect(right.contains(near(CGPoint(x: 5000, y: 0))))
     }
 
+    static let promptSize = CGSize(width: 330, height: 120)
+
+    func box(_ bubble: Bubble, clearOf prompt: CGRect?, pointer: CGPoint) -> CGRect {
+        let placed = ReplyAnchor.clear(bubble, of: prompt, pointer: pointer, screens: [main, right])
+        return OverlayRenderer.layout(placed, pointer: pointer, screens: [main, right]).box
+    }
+
+    @Test(arguments: [1, 12, 200]) func aReplyNeverCoversTheApprovalPrompt(words: Int) {
+        let reply = Bubble(Array(repeating: "word", count: words).joined(separator: " "))
+        for screen in [main, right] {
+            for fx in stride(from: 0.0, through: 1, by: 0.1) {
+                for fy in stride(from: 0.0, through: 1, by: 0.1) {
+                    let p = CGPoint(x: screen.minX + fx * (screen.width - 1), y: screen.minY + fy * (screen.height - 1))
+                    let prompt = BubbleLayout.frame(Self.promptSize, placement: .pointer, pointer: p, screens: [main, right])
+                    let shown = box(reply, clearOf: prompt, pointer: p)
+                    #expect(!shown.insetBy(dx: -4, dy: -4).intersects(prompt), "pointer \(p)")
+                    #expect(screen.contains(shown), "pointer \(p)")
+                }
+            }
+        }
+    }
+
+    @Test func aReplyGoesJustAboveThePromptOrBelowItAtTheTop() {
+        let reply = Bubble("Click to allow it", placement: .at(CGPoint(x: 516, y: 322)))
+        let middle = CGRect(origin: CGPoint(x: 516, y: 322), size: Self.promptSize)
+        let above = box(reply, clearOf: middle, pointer: .zero)
+        #expect(above.maxY == middle.minY - BubbleLayout.avoidGap)
+        #expect(above.minX == 516)
+        let top = CGRect(origin: CGPoint(x: 516, y: 8), size: Self.promptSize)
+        let below = box(Bubble("Click to allow it", placement: .at(top.origin)), clearOf: top, pointer: .zero)
+        #expect(below.minY == top.maxY + BubbleLayout.avoidGap)
+    }
+
+    @Test func aReplyStaysPutWithNoPromptOrOneElsewhere() {
+        let p = CGPoint(x: 500, y: 300)
+        let reply = Bubble("Done", placement: .near(p))
+        #expect(ReplyAnchor.clear(reply, of: nil, pointer: p, screens: [main, right]) == reply)
+        let elsewhere = CGRect(origin: CGPoint(x: 1600, y: 300), size: Self.promptSize)
+        #expect(ReplyAnchor.clear(reply, of: elsewhere, pointer: p, screens: [main, right]) == reply)
+    }
+
     @Test func rendererLayoutWrapsLongTextAndCoversTheTail() {
         let long = Bubble(Array(repeating: "word", count: 60).joined(separator: " "))
         let (box, _) = OverlayRenderer.layout(long, pointer: CGPoint(x: 100, y: 100), screens: [main])

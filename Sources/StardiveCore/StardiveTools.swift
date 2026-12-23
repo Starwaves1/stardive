@@ -31,8 +31,6 @@ public struct StardiveTools: Sendable {
     static let inputTools: Set<String> = ["click", "type", "key", "scroll", "drag", "open_app", "open_url"]
     /// Tools that wait while the user talks and fail while a request waits for the user: input, and window moves that steal focus or switch Spaces.
     static let gatedTools = inputTools.union(["move_window", "set_fullscreen"])
-    /// Characters typed between gate checks: about 100 ms at LiveDesktop's 8 ms a character.
-    static let typeChunk = 12
 
     public init(desktop: any Desktop, overlay: any Overlay, settle: Duration = .milliseconds(120),
                 gatePoll: Duration = .milliseconds(100), pauseLimit: Duration = .seconds(10),
@@ -70,10 +68,11 @@ public struct StardiveTools: Sendable {
             "y": number("y in screenshot pixels"),
             "button": .object(["type": "string", "enum": ["left", "right", "middle"]]),
             "count": .object(["type": "integer", "minimum": 1, "maximum": 3, "description": "2 for double-click"]),
+            "foreground": foregroundParam,
         ], ["x", "y"]),
-        tool("type", "Type text into the focused field.", ["text": .object(["type": "string"])], ["text"]),
+        tool("type", "Type text into the focused field.", ["text": .object(["type": "string"]), "foreground": foregroundParam], ["text"]),
         tool("key", "Press a key or shortcut, e.g. \"return\", \"esc\", \"cmd+s\", \"cmd+shift+t\", \"down\".",
-             ["combo": .object(["type": "string"])], ["combo"]),
+             ["combo": .object(["type": "string"]), "foreground": foregroundParam], ["combo"]),
         tool("scroll", "Scroll at a point.", [
             "display": displayParam,
             "x": number("x in screenshot pixels"),
@@ -347,38 +346,20 @@ public struct StardiveTools: Sendable {
             let point = try await map(x, y, display)
             let button = MouseButton(rawValue: args["button"]?.string ?? "left") ?? .left
             let count = min(max(args["count"]?.int ?? 1, 1), 3)
-            await showCursor(at: point, .click)
-            let route = try await quiet.click(desktop, at: point, button: button, count: count, display: display.id, log: log)
+            await showCursor(at: point, .click(button, count: count))
+            let route = try await quiet.click(desktop, at: point, button: button, count: count, display: display.id,
+                                              foreground: args["foreground"] == .bool(true), log: log)
             return "click \(button.rawValue)\(count > 1 ? " x\(count)" : "") at (\(Int(x)), \(Int(y))) = pt (\(Int(point.x)), \(Int(point.y))) (\(route.rawValue))"
         case "type":
             guard let text = args["text"]?.string, !text.isEmpty else { throw DesktopError("text is required") }
-            let characters = Array(text)
-            let aim = await quiet.keyAim(desktop)
-            var typed = 0
-            var route: InputRoute?
-            while typed < characters.count {
-                if typed > 0 {
-                    let waited: Bool
-                    do { waited = try await waitWhileHeTalks() } catch {
-                        throw DesktopError("Typed \(typed) of \(characters.count) characters, then stopped. \(error)")
-                    }
-                    // The user's hold may have begun mid-chunk: the capture panel took focus and swallowed the rest of it.
-                    if waited {
-                        throw DesktopError("Typed up to \(typed) of \(characters.count) characters before the user started talking; some characters in the last chunk may have been dropped, so check the field before continuing.")
-                    }
-                }
-                let chunk = characters[typed..<min(typed + Self.typeChunk, characters.count)]
-                let went = try await quiet.type(desktop, String(chunk), aim: aim, log: log)
-                // A chunk that fell back to lending focus is what the call reports.
-                if route != .restore { route = went }
-                typed += chunk.count
-            }
-            return "typed \(characters.count) characters\(route.map { " (\($0.rawValue))" } ?? "")"
+            let typed = try await type(text, foreground: args["foreground"] == .bool(true))
+            let amount = typed.route == .unverifiedTyping ? "up to \(typed.count) of \(text.count)" : "\(typed.count)"
+            return "typed \(amount) characters\(typed.route.map { " (\($0.rawValue))" } ?? "")"
         case "key":
             let comboText = args["combo"]?.string ?? ""
             let combo: KeyCombo
             do { combo = try KeyCombo.parse(comboText) } catch { throw DesktopError(error.description) }
-            let route = try await quiet.key(desktop, combo)
+            let route = try await quiet.key(desktop, combo, foreground: args["foreground"] == .bool(true))
             return "key \(comboText)\(route.map { " (\($0.rawValue))" } ?? "")"
         case "scroll":
             let (x, y) = (try num(args, "x"), try num(args, "y"))
@@ -391,7 +372,7 @@ public struct StardiveTools: Sendable {
             case "right": (-amount, 0)
             default: throw DesktopError("direction must be up, down, left or right")
             }
-            await showCursor(at: point, .scroll)
+            await showCursor(at: point, .scroll(dx: dx, dy: dy))
             let route = try await quiet.scroll(desktop, at: point, dx: dx, dy: dy, display: display.id, log: log)
             return "scroll \(args["direction"]?.string ?? "") \(amount) at (\(Int(x)), \(Int(y))) (\(route.rawValue))"
         case "drag":
@@ -504,9 +485,7 @@ public struct StardiveTools: Sendable {
 
     /// While the app says the user's voice holds input (talk key down, capture holding focus), input waits; after `pauseLimit`
     /// it fails. A hold reason (a request waits for the user) fails it at once. No app to ask means no wait.
-    /// True when it waited.
-    @discardableResult
-    private func waitWhileHeTalks() async throws -> Bool {
+    private func waitWhileHeTalks() async throws {
         let deadline = ContinuousClock.now + pauseLimit
         var waited = false
         while true {
@@ -521,12 +500,31 @@ public struct StardiveTools: Sendable {
             try await Task.sleep(for: gatePoll)
         }
         if waited { log("waited while the user talked") }
-        return waited
     }
 
     /// Claude's own pointer goes where it acts. Only a picture: no app to show it never stops the action.
     private func showCursor(at point: CGPoint, _ action: CursorAction) async {
         _ = try? await overlay.send(.cursorMove(x: point.x, y: point.y, action: action))
+    }
+
+    /// The user started talking, or a request began waiting for the user, with `typed` characters typed.
+    private struct TypingStopped: Error { let typed: Int }
+
+    /// Types in chunks, looking between them for the user's voice. When it comes, the typing (and any focus it borrowed) ends at
+    /// once; the call answers when the user is done.
+    private func type(_ text: String, foreground: Bool) async throws -> QuietInput.Typed {
+        do {
+            return try await quiet.type(desktop, text, aim: await quiet.keyAim(desktop), foreground: foreground, between: { typed in
+                let gate = await gate()
+                if gate.paused || gate.reason != nil { throw TypingStopped(typed: typed) }
+            }, log: log)
+        } catch let stop as TypingStopped {
+            do { try await waitWhileHeTalks() } catch {
+                throw DesktopError("Typed \(stop.typed) of \(text.count) characters, then stopped. \(error)")
+            }
+            // The user's hold may have begun mid-chunk: the capture panel took focus and swallowed the rest of it.
+            throw DesktopError("Typed up to \(stop.typed) of \(text.count) characters before the user started talking; some characters in the last chunk may have been dropped, so check the field before continuing.")
+        }
     }
 
     private func gate() async -> (paused: Bool, reason: String?) {
@@ -590,6 +588,11 @@ public struct StardiveTools: Sendable {
     static let displayParam: JSONValue = .object([
         "type": ["string", "integer"],
         "description": "optional display id or name; default: the display of the latest screenshot",
+    ])
+
+    static let foregroundParam: JSONValue = .object([
+        "type": "boolean",
+        "description": "default false. Set true to force activated foreground input if background delivery didn't take effect",
     ])
 
     private static func number(_ description: String) -> JSONValue {

@@ -61,10 +61,16 @@ public struct Drawing: Codable, Sendable, Equatable {
 
 /// What Claude's own pointer does on arriving at a point.
 public enum CursorAction: String, Codable, Sendable, Equatable {
-    case move, click, scroll, dragStart, dragEnd
+    case move, click, doubleClick, rightClick, scrollUp, scrollDown, scrollLeft, scrollRight, dragStart, dragEnd
 
-    /// Actions that ripple on arrival.
-    public var ripples: Bool { [.click, .scroll, .dragStart].contains(self) }
+    public static func click(_ button: MouseButton, count: Int) -> CursorAction {
+        button == .right ? .rightClick : count > 1 ? .doubleClick : .click
+    }
+
+    /// `dx`, `dy` as the scroll tool counts them: positive is left and up.
+    public static func scroll(dx: Int, dy: Int) -> CursorAction {
+        dy != 0 ? (dy > 0 ? .scrollUp : .scrollDown) : (dx > 0 ? .scrollLeft : .scrollRight)
+    }
 }
 
 public enum OverlayRequest: Codable, Sendable, Equatable {

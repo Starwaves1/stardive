@@ -300,6 +300,15 @@ final class CallPillView: NSView {
     }
 }
 
+/// Where the approval prompt is on screen (global top-left points), for the reply window to stay clear of.
+@MainActor
+enum PromptArea {
+    static var frame: CGRect? {
+        didSet { if frame != nil { onShow() } }
+    }
+    static var onShow: () -> Void = {}
+}
+
 /// "Stardive wants Notion to …" by the pointer, with This session / Always / No. Clickable, but never takes focus,
 /// and left out of Claude's screenshots.
 @MainActor
@@ -331,11 +340,13 @@ final class ConnectorPrompt {
         let box = BubbleLayout.frame(ConnectorPromptView.size, placement: .pointer, pointer: pointer, screens: NSScreen.screens.map(\.displayBounds))
         panel.setFrame(NSScreen.cocoaRect(box), display: true)
         panel.orderFrontRegardless()
+        PromptArea.frame = box
     }
 
     func hide() {
         panel.orderOut(nil)
         shown = nil
+        PromptArea.frame = nil
     }
 
     /// A small "…" while a separate model decides what the user's words meant.

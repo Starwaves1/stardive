@@ -66,7 +66,12 @@ actor RecordingDesktop: Desktop {
     var afterType: (@Sendable (Int) async -> Void)?
     func onType(_ hook: @escaping @Sendable (Int) async -> Void) { afterType = hook }
     func type(_ text: String) async {
-        actions.append(.type(text))
+        if let loan {
+            actions.append(.lendType(text, pid: loan.pid, window: loan.window))
+            fields[loan.pid]? += text
+        } else {
+            actions.append(.type(text))
+        }
         await typed()
     }
     private func typed() async {
@@ -78,7 +83,28 @@ actor RecordingDesktop: Desktop {
         }.count
         await afterType?(typed)
     }
-    func key(_ combo: KeyCombo) { actions.append(.key(combo)) }
+    func key(_ combo: KeyCombo) {
+        actions.append(loan.map { .lendFocus(combo, pid: $0.pid, window: $0.window) } ?? .key(combo))
+        opened(by: combo)
+    }
+    /// A shortcut that gives another window its app's focus, `after` a moment; a focus loan puts the user's window back at its end.
+    /// `listed` is what the window list shows for it.
+    var opens: (combo: KeyCombo, window: TargetApp, listed: TargetApp, after: Duration)?
+    func set(opens window: TargetApp, on combo: KeyCombo, after: Duration = .zero, listed: TargetApp? = nil) {
+        opens = (combo, window, listed ?? window, after)
+    }
+    private func opened(by combo: KeyCombo) {
+        guard let opens, opens.combo == combo else { return }
+        guard opens.after > .zero else { return show(opens.window, listed: opens.listed) }
+        Task {
+            try? await Task.sleep(for: opens.after)
+            show(opens.window, listed: opens.listed)
+        }
+    }
+    private func show(_ window: TargetApp, listed: TargetApp) {
+        live[window.window] = .some(listed)
+        keyWindows[window.pid] = window.window
+    }
     func scroll(at point: CGPoint, dx: Int, dy: Int) { actions.append(.scroll(point, dx, dy)) }
     func drag(from start: CGPoint, to end: CGPoint) { actions.append(.drag(start, end)) }
     func openApp(_ name: String) { actions.append(.openApp(name)) }
@@ -139,27 +165,54 @@ actor RecordingDesktop: Desktop {
     func set(menu: [KeyCombo]) { self.menu = menu }
     func backgroundType(_ text: String, to pid: Int32) async -> Bool {
         actions.append(.backgroundType(text, pid: pid))
-        if !dropsPostedTyping.contains(pid) { fields[pid]? += text }
+        if !dropsPostedTyping.contains(pid), !staleField.contains(pid) { fields[pid]? += text }
         await typed()
         return true
     }
     func backgroundKey(_ combo: KeyCombo, to pid: Int32) -> Bool {
         actions.append(.backgroundKey(combo, pid: pid))
+        opened(by: combo)
         return true
     }
     func pressMenuShortcut(_ combo: KeyCombo, in pid: Int32) -> Bool {
         guard menu.contains(combo) else { return false }
         actions.append(.menuShortcut(combo, pid: pid))
+        opened(by: combo)
         return true
     }
-    func lendFocus(to pid: Int32, window: UInt32?, for input: LentInput) async {
-        switch input {
-        case .key(let combo): actions.append(.lendFocus(combo, pid: pid, window: window))
-        case .type(let text):
-            actions.append(.lendType(text, pid: pid, window: window))
-            fields[pid]? += text
-            await typed()
+    /// What the window does on screen after typing posted to it: by default it changes, unless its app drops the typing.
+    var typingShows: BackgroundOutcome?
+    func set(typingShows: BackgroundOutcome?) { self.typingShows = typingShows }
+    /// Typing the app takes but Accessibility never shows, as in an inactive Zen.
+    var staleField: Set<Int32> = []
+    func set(staleField pid: Int32) { staleField.insert(pid) }
+    var probes = 0
+    func backgroundType(_ text: String, in window: TargetWindow, probe: Duration) async -> BackgroundOutcome {
+        probes += 1
+        let shows = typingShows ?? (dropsPostedTyping.contains(window.pid) ? .unchanged : .changed)
+        if shows != .skipped { _ = await backgroundType(text, to: window.pid) }
+        return shows
+    }
+
+    /// The loan running now, and the app that had focus at the start and end of each.
+    var loan: (pid: Int32, window: UInt32?)?
+    var loans: [Loan] = []
+    var loansAllowed = Int.max
+    func allow(loans: Int) { loansAllowed = loans }
+    struct Loan: Equatable { let from: Int32?, to: Int32, back: Int32? }
+    func lendFocus(to pid: Int32, window: UInt32?, _ body: @Sendable () async throws -> Void) async throws {
+        if loans.count == loansAllowed { throw DesktopError("couldn't give that app focus for the input") }
+        let theirs = front, hisWindow = theirs == pid ? keyWindows[pid] : nil
+        (loan, front) = ((pid, window), pid)
+        var failure: Error?
+        do { try await body() } catch { failure = error }
+        loan = nil
+        if !(failure is FocusLoan.Lost) {
+            front = theirs
+            if let hisWindow { keyWindows[pid] = hisWindow }
         }
+        loans.append(Loan(from: theirs, to: pid, back: front))
+        if let failure { throw failure }
     }
 }
 
@@ -181,6 +234,14 @@ struct StardiveToolsTests {
         #expect(!out.isError)
         #expect(await desktop.actions == [.click(CGPoint(x: 720, y: 450), .left, 2)])
         #expect(out.content.contains { $0["type"] == "image" && $0["mimeType"] == "image/jpeg" })
+    }
+
+    @Test(arguments: ["click", "type", "key"]) func inputToolsOfferForeground(_ name: String) {
+        let tool = StardiveTools.definitions.first { $0["name"]?.string == name }
+        let schema = tool?["inputSchema"]
+        #expect(schema?["properties"]?["foreground"]?["type"] == "boolean")
+        #expect(schema?["properties"]?["foreground"]?["description"]?.string?.contains("Set true to force activated foreground input if background delivery didn't take effect") == true)
+        #expect(schema?["required"]?.array?.contains("foreground") == false)
     }
 
     @Test func outOfBoundsClickDoesNothing() async {

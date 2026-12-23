@@ -69,6 +69,45 @@ struct QuietInputTests {
         #expect(text(out).contains("(bg)"))
     }
 
+    let zen = TargetApp(pid: 60, bundleID: "app.zen-browser.zen", window: 31, bounds: CGRect(x: 0, y: 0, width: 1440, height: 900))
+
+    /// A posted click never reaches an inactive Gecko window, so none is wasted on it, the first time or later.
+    @Test func aGeckoClickAccessibilityCantPressBorrowsThePointerAtOnce() async {
+        await desktop.quiet(app: zen, background: .changed)
+        for _ in 1...2 { #expect(text(await tools.call("click", ["x": 100, "y": 100])).contains("(restore)")) }
+        let p = await clickedPoint()!
+        #expect(await desktop.actions == [.click(p, .left, 1), .click(p, .left, 1)])
+    }
+
+    @Test func aGeckoControlOrLinkIsStillPressed() async {
+        await desktop.quiet(press: true, app: zen)
+        #expect(text(await tools.call("click", ["x": 100, "y": 100])).contains("(ax)"))
+    }
+
+    @Test func aForegroundClickSkipsEveryQuietRoute() async {
+        await desktop.quiet(press: true, app: safari, background: .changed)
+        let out = await tools.call("click", ["x": 100, "y": 100, "foreground": .bool(true)])
+        #expect(text(out).contains("(restore)"))
+        let p = await clickedPoint()!
+        #expect(await desktop.actions == [.click(p, .left, 1)])
+        #expect(quiet.target?.pid == safari.pid)
+
+        #expect(text(await tools.call("click", ["x": 100, "y": 100, "foreground": .bool(false)])).contains("(ax)"))
+    }
+
+    @Test(arguments: [("app.zen-browser.zen", true, true), ("org.mozilla.firefox", true, true), ("com.apple.Safari", false, true),
+                      ("com.google.Chrome.canary", false, true), ("com.apple.TextEdit", false, false), ("app.zen", false, false)])
+    func browsersAreKnownByBundleID(_ id: String, _ gecko: Bool, _ browser: Bool) {
+        let app = TargetApp(pid: 1, bundleID: id, window: 1, bounds: .zero)
+        #expect(app.isGecko == gecko)
+        #expect(app.isBrowser == browser)
+    }
+
+    @Test func aProcessWithoutABundleIDIsNoBrowser() {
+        let app = TargetApp(pid: 1, bundleID: nil, window: 1, bounds: .zero)
+        #expect(!app.isGecko && !app.isBrowser)
+    }
+
     /// A background click not posted (no change signal, or a background app): the pointer is borrowed, the app isn't blamed.
     @Test func aSkippedBackgroundClickBorrowsThePointerWithoutRemembering() async {
         await desktop.quiet(app: safari, background: .skipped)
@@ -147,7 +186,7 @@ struct QuietInputTests {
         _ = await tools.call("scroll", ["x": 100, "y": 100, "direction": "down"])
         #expect(await overlay.cursor == [
             .cursorMove(x: p.x, y: p.y, action: .click),
-            .cursorMove(x: p.x, y: p.y, action: .scroll),
+            .cursorMove(x: p.x, y: p.y, action: .scrollDown),
         ])
     }
 
@@ -183,12 +222,12 @@ struct AXPressTests {
     let button = CGRect(x: 40, y: 10, width: 80, height: 24)
 
     @Test(arguments: ["AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXMenuBarItem", "AXPopUpButton",
-                      "AXDisclosureTriangle", "AXTab", "AXIncrementor"])
-    func nativeControlsArePressed(_ role: String) {
+                      "AXDisclosureTriangle", "AXTab", "AXIncrementor", "AXLink"])
+    func controlsAndLinksArePressed(_ role: String) {
         #expect(AXPress.eligible(role: role, actions: ["AXPress"], frame: button, at: point))
     }
 
-    @Test(arguments: ["AXWindow", "AXGroup", "AXScrollArea", "AXWebArea", "AXTextField", "AXTextArea", "AXStaticText", "AXLink"])
+    @Test(arguments: ["AXWindow", "AXGroup", "AXScrollArea", "AXWebArea", "AXTextField", "AXTextArea", "AXStaticText", "AXImage"])
     func containersFieldsAndTextAreClicked(_ role: String) {
         #expect(!AXPress.eligible(role: role, actions: ["AXPress"], frame: button, at: point))
     }
@@ -198,6 +237,13 @@ struct AXPressTests {
         #expect(!AXPress.eligible(role: "AXButton", actions: ["AXPress"], frame: button, at: CGPoint(x: 300, y: 300)))
         #expect(!AXPress.eligible(role: "AXButton", actions: ["AXPress"], frame: nil, at: point))
         #expect(!AXPress.eligible(role: nil, actions: ["AXPress"], frame: button, at: point))
+    }
+
+    /// A link wrapped around a whole card or page section is a container: the click may be meant for something inside it.
+    @Test func aGiantLinkIsClickedInsteadOfPressed() {
+        #expect(!AXPress.eligible(role: "AXLink", actions: ["AXPress"], frame: CGRect(x: 0, y: 0, width: 600, height: 100), at: point))
+        #expect(!AXPress.eligible(role: "AXLink", actions: ["AXPress"], frame: CGRect(x: 0, y: 0, width: 300, height: 200), at: point))
+        #expect(!AXPress.eligible(role: "AXLink", actions: [], frame: button, at: point))
     }
 
     @Test func hugeOrEmptyControlsAreClicked() {
@@ -235,10 +281,10 @@ struct AgentCursorTests {
     @Test func aMoveReachesThePointerOnlyDuringATask() {
         var board = DrawingBoard()
         let seen = Seen()
-        #expect(board.apply(.cursorMove(x: 5, y: 6, action: .scroll), hooks(live: true, seen)).error == nil)
+        #expect(board.apply(.cursorMove(x: 5, y: 6, action: .scrollDown), hooks(live: true, seen)).error == nil)
         #expect(seen.moves.count == 1)
         #expect(seen.moves.first?.0 == CGPoint(x: 5, y: 6))
-        #expect(seen.moves.first?.1 == .scroll)
+        #expect(seen.moves.first?.1 == .scrollDown)
 
         #expect(board.apply(.cursorMove(x: 1, y: 1, action: .click), hooks(live: false, seen)).error != nil)
         #expect(seen.moves.count == 1)
@@ -253,9 +299,14 @@ struct AgentCursorTests {
         #expect(seen.hides == 2)
     }
 
-    @Test func onlyClicksScrollsAndGrabsRipple() {
-        let ripples = [CursorAction.move, .click, .scroll, .dragStart, .dragEnd].filter(\.ripples)
-        #expect(ripples == [.click, .scroll, .dragStart])
+    @Test func eachMouseActionHasItsOwnPicture() {
+        #expect(CursorAction.click(.left, count: 1) == .click)
+        #expect(CursorAction.click(.left, count: 2) == .doubleClick)
+        #expect(CursorAction.click(.right, count: 1) == .rightClick)
+        #expect(CursorAction.scroll(dx: 0, dy: -5) == .scrollDown)
+        #expect(CursorAction.scroll(dx: 0, dy: 5) == .scrollUp)
+        #expect(CursorAction.scroll(dx: -5, dy: 0) == .scrollRight)
+        #expect(CursorAction.scroll(dx: 5, dy: 0) == .scrollLeft)
     }
 
     @Test func theGlideEasesOutAndLands() {
@@ -623,21 +674,313 @@ struct TargetWindowTests {
         ])
     }
 
-    /// Background typing its field never showed is typed again by lending focus, once, and that app lends from then on.
-    @Test func typingAFieldDidntShowIsRetypedByLendingFocusAndTheAppIsRemembered() async throws {
+    let url = "amazon.com/your-orders/search?search=microphone"
+    var urlChunks: [String] { ["amazon.com/y", "our-orders/s", "earch?search", "=microphone"] }
+    static let unverified = "(bg, unverified — no visible change; check the screenshot and retry with foreground: true if nothing appeared)"
+
+    /// Typing neither its field nor its window showed is reported, never typed again: it may have landed all the same.
+    /// That app borrows focus from then on.
+    @Test(arguments: ["", nil] as [String?])
+    func typingNothingShowedIsReportedUnverifiedAndNeverRetyped(_ field: String?) async throws {
+        let n = await clickIntoSafari()
+        await desktop.set(field: field, of: 41, dropsPostedTyping: true)
+        let out = await tools.call("type", ["text": .string(url)])
+        #expect(!out.isError)
+        #expect(text(out).hasPrefix("typed up to 12 of 47 characters \(Self.unverified)"))
+        #expect(await actions(after: n) == [.backgroundType(urlChunks[0], pid: 41)])
+        #expect(await desktop.loans.isEmpty)
+        #expect(sink.lines.contains("com.apple.Safari showed no change after background typing; lending it focus for keys this session"))
+
+        let m = await desktop.actions.count
+        #expect(text(await tools.call("type", ["text": "yo"])).hasPrefix("typed 2 characters (restore)"))
+        _ = await tools.call("key", ["combo": "tab"])
+        #expect(await actions(after: m) == [.lendType("yo", pid: 41, window: 7), .lendFocus(try KeyCombo.parse("tab"), pid: 41, window: 7)])
+    }
+
+    /// Once the first chunk shows no sign of landing, the other two aren't sent after it.
+    @Test func anUnverifiedFirstChunkStopsTheRest() async {
         let n = await clickIntoSafari()
         await desktop.set(field: "", of: 41, dropsPostedTyping: true)
-        let out = await tools.call("type", ["text": "hi"])
+        let out = await tools.call("type", ["text": "aaaaaaaaaaaabbbbbbbbbbbbcccccc"])
         #expect(!out.isError)
-        #expect(text(out).hasPrefix("typed 2 characters (restore)"))
-        #expect(await desktop.fields[41] == "hi")
-        #expect(sink.lines.contains("com.apple.Safari ignored background typing; lending it focus for keys this session"))
+        #expect(text(out).hasPrefix("typed up to 12 of 30 characters \(Self.unverified)"))
+        #expect(await actions(after: n) == [.backgroundType("aaaaaaaaaaaa", pid: 41)])
+        #expect(await desktop.loans.isEmpty)
+    }
+
+    /// With no change signal nothing says the app dropped the first chunk, so the rest follows it.
+    @Test func typingNothingCouldCheckIsSentWhole() async {
+        let n = await clickIntoSafari()
+        await desktop.set(typingShows: .skipped)
+        #expect(text(await tools.call("type", ["text": .string(url)])).hasPrefix("typed up to 47 of 47 characters \(Self.unverified)"))
+        #expect(await actions(after: n) == urlChunks.map { .backgroundType($0, pid: 41) })
+    }
+
+    /// An inactive Zen takes the keys while Accessibility still shows the old text: the screen's change settles it.
+    @Test func typingOnlyTheScreenShowedIsVerifiedAndNotProbedAgain() async {
+        let n = await clickIntoSafari()
+        await desktop.set(field: "", of: 41)
+        await desktop.set(staleField: 41)
+        #expect(text(await tools.call("type", ["text": .string(url)])).hasPrefix("typed 47 characters (bg),"))
+        #expect(text(await tools.call("type", ["text": "hi"])).hasPrefix("typed 2 characters (bg),"))
+        #expect(await actions(after: n) == (urlChunks + ["hi"]).map { .backgroundType($0, pid: 41) })
+        #expect(await desktop.probes == 1)
+    }
+
+    @Test func typingOnlyItsFieldShowedIsVerified() async {
+        let n = await clickIntoSafari()
+        await desktop.set(field: "", of: 41)
+        await desktop.set(typingShows: .unchanged)
+        #expect(text(await tools.call("type", ["text": "hi"])).hasPrefix("typed 2 characters (bg),"))
         _ = await tools.call("type", ["text": "yo"])
-        _ = await tools.call("key", ["combo": "tab"])
+        #expect(await actions(after: n) == [.backgroundType("hi", pid: 41), .backgroundType("yo", pid: 41)])
+        #expect(await desktop.probes == 1)
+    }
+
+    /// No change signal: typed once all the same, judged by its field alone.
+    @Test func withoutAScreenSignalItsFieldDecides() async {
+        let n = await clickIntoSafari()
+        await desktop.set(field: "", of: 41)
+        await desktop.set(typingShows: .skipped)
+        #expect(text(await tools.call("type", ["text": "hi"])).hasPrefix("typed 2 characters (bg),"))
+        #expect(await actions(after: n) == [.backgroundType("hi", pid: 41)])
+    }
+
+    /// With no signal of any kind the app isn't blamed, but Claude is still told to look.
+    @Test func typingNothingCouldCheckIsUnverifiedWithoutBlamingTheApp() async {
+        let n = await clickIntoSafari()
+        await desktop.set(typingShows: .skipped)
+        for _ in 1...2 { #expect(text(await tools.call("type", ["text": "hi"])).contains(Self.unverified)) }
+        #expect(await actions(after: n) == [.backgroundType("hi", pid: 41), .backgroundType("hi", pid: 41)])
+        #expect(await desktop.loans.isEmpty)
+    }
+
+    /// The user's app, borrowed once for the whole text and handed back, however many chunks it takes.
+    @Test func lentTypingTakesOneLoanForEveryChunk() async {
+        let n = await clickIntoSafari()
+        let out = await tools.call("type", ["text": .string(url), "foreground": .bool(true)])
+        #expect(text(out).hasPrefix("typed 47 characters (restore)"))
+        #expect(await actions(after: n) == urlChunks.map { .lendType($0, pid: 41, window: 7) })
+        #expect(await desktop.loans == [.init(from: 99, to: 41, back: 99)])
+        #expect(await desktop.probes == 0)
+    }
+
+    /// The user's voice ends the loan at once, before the wait for the user to finish, so the user's focus isn't held while the user talks.
+    @Test func hisVoiceMidLoanHandsFocusBackBeforeHeIsDoneTalking() async {
+        let n = await clickIntoSafari()
+        let (overlay, desktop) = (overlay, desktop)
+        await desktop.onType { typed in if typed == 2 { await overlay.pause(true) } }
+        let tools = tools
+        let call = Task { [url] in await tools.call("type", ["text": .string(url), "foreground": .bool(true)]) }
+        while await desktop.loans.isEmpty { try? await Task.sleep(for: .milliseconds(2)) }
+        #expect(await overlay.paused)
+        #expect(await desktop.front == 99)
+        await overlay.pause(false)
+        let out = await call.value
+        #expect(out.isError)
+        #expect(text(out).contains("Typed up to 24 of 47 characters before the user started talking"))
+        #expect(await actions(after: n) == urlChunks.prefix(2).map { .lendType($0, pid: 41, window: 7) })
+        #expect(await desktop.loans == [.init(from: 99, to: 41, back: 99)])
+    }
+
+    /// The user switches to another app mid-loan: the rest isn't typed into it, and it isn't taken from the user for the app the user left.
+    @Test func focusHeTakesBackMidLoanIsBorrowedAgainForTheRest() async {
+        let n = await clickIntoSafari()
+        let desktop = desktop
+        await desktop.onType { typed in if typed == 2 { await desktop.focus(55) } }
+        let out = await tools.call("type", ["text": .string(url), "foreground": .bool(true)])
+        #expect(!out.isError)
+        #expect(await actions(after: n) == urlChunks.map { .lendType($0, pid: 41, window: 7) })
+        #expect(await desktop.loans == [.init(from: 99, to: 41, back: 55), .init(from: 55, to: 41, back: 55)])
+    }
+
+    @Test func aSecondLoanThatFailsSaysHowMuchIsAlreadyTyped() async {
+        let n = await clickIntoSafari()
+        let desktop = desktop
+        await desktop.allow(loans: 1)
+        await desktop.onType { typed in if typed == 2 { await desktop.focus(55) } }
+        let out = await tools.call("type", ["text": .string(url), "foreground": .bool(true)])
+        #expect(out.isError)
+        #expect(text(out) == "Error: Typed 24 characters, then lost focus. couldn't give that app focus for the input")
+        #expect(await actions(after: n).count == 2)
+        #expect(await desktop.front == 55)
+    }
+
+    @Test func aForegroundKeyIsPressedOnALoanNotPostedOrPickedFromAMenu() async throws {
+        let n = await clickIntoSafari()
+        let (copy, down) = (try KeyCombo.parse("cmd+c"), try KeyCombo.parse("down"))
+        await desktop.set(menu: [copy])
+        for combo in ["cmd+c", "down"] {
+            #expect(text(await tools.call("key", ["combo": .string(combo), "foreground": .bool(true)])).hasPrefix("key \(combo) (restore)"))
+        }
+        #expect(await actions(after: n) == [.lendFocus(copy, pid: 41, window: 7), .lendFocus(down, pid: 41, window: 7)])
+    }
+
+    /// A browser opens its address bar unfocused in an inactive window, so the menu item is pressed on a loan; the URL typed
+    /// next still goes in the background.
+    @Test(arguments: ["cmd+t", "cmd+l"]) func aBrowsersAddressBarOpensOnALoan(_ shortcut: String) async throws {
+        let n = await clickIntoSafari()
+        let combo = try KeyCombo.parse(shortcut)
+        await desktop.set(menu: [combo])
+        #expect(text(await tools.call("key", ["combo": .string(shortcut)])).hasPrefix("key \(shortcut) (restore)"))
+        #expect(await desktop.loans == [.init(from: 99, to: 41, back: 99)])
+        #expect(text(await tools.call("type", ["text": "example.com"])).hasPrefix("typed 11 characters (bg)"))
+        #expect(await actions(after: n) == [.menuShortcut(combo, pid: 41), .backgroundType("example.com", pid: 41)])
+    }
+
+    /// A Gecko window's first activation gives the page focus whatever was opened, so it gets that over with first, once.
+    @Test func aGeckoWindowThatNeverHeldFocusIsActivatedOnceBeforeItsAddressBarOpens() async throws {
+        await twoDisplays()
+        let zen = TargetApp(pid: 60, bundleID: "app.zen-browser.zen", window: 31, bounds: safari.bounds)
+        await desktop.quiet(press: true, app: zen)
+        _ = await tools.call("click", ["x": 100, "y": 100, "display": 2])
+        let n = await desktop.actions.count
+        let newTab = try KeyCombo.parse("cmd+t")
+        await desktop.set(menu: [newTab])
+        let loan = RecordingDesktop.Loan(from: 99, to: 60, back: 99)
+        _ = await tools.call("key", ["combo": "cmd+t"])
+        #expect(await desktop.loans == [loan, loan])
+        _ = await tools.call("key", ["combo": "cmd+t"])
+        #expect(await desktop.loans == [loan, loan, loan])
+        #expect(await actions(after: n) == [.menuShortcut(newTab, pid: 60), .menuShortcut(newTab, pid: 60)])
+    }
+
+    @Test func aGeckoWindowAClickActivatedNeedsNoSecondActivation() async throws {
+        await twoDisplays()
+        await desktop.quiet(app: TargetApp(pid: 60, bundleID: "app.zen-browser.zen", window: 31, bounds: safari.bounds))
+        _ = await tools.call("click", ["x": 100, "y": 100, "display": 2])
+        await desktop.set(menu: [try KeyCombo.parse("cmd+t")])
+        _ = await tools.call("key", ["combo": "cmd+t"])
+        #expect(await desktop.loans.count == 1)
+    }
+
+    let zen = TargetApp(pid: 60, bundleID: "app.zen-browser.zen", window: 31, bounds: CGRect(x: 0, y: 0, width: 1440, height: 900))
+    let finder = TargetApp(pid: 70, bundleID: "com.apple.finder", window: 51, bounds: CGRect(x: 0, y: 0, width: 900, height: 600))
+    let openLocation = KeyCombo(keyCode: 37, flags: .maskCommand)
+    let goTo = KeyCombo(keyCode: 5, flags: [.maskCommand, .maskShift])
+
+    /// Claude's window is `app`'s, activated once already, with `shortcut` just pressed; the actions recorded after it.
+    func press(_ shortcut: KeyCombo, _ name: String, in app: TargetApp) async -> Int {
+        await twoDisplays()
+        await desktop.quiet(app: app)
+        _ = await tools.call("click", ["x": 100, "y": 100, "display": 2])
+        await desktop.set(menu: [shortcut])
+        #expect(text(await tools.call("key", ["combo": .string(name)])).hasPrefix("key \(name) (restore)"))
+        return await desktop.actions.count
+    }
+
+    /// The bar's old text may have lost its selection since ⌘L, and the new URL went after it: it is selected again under the
+    /// loan the URL is typed on. Only that typing: the next adds to it.
+    @Test func typingAfterCommandLInZenReplacesTheAddress() async {
+        let n = await press(openLocation, "cmd+l", in: zen)
+        #expect(text(await tools.call("type", ["text": "example.com/ab"])).hasPrefix("typed 14 characters (restore)"))
+        #expect(await desktop.loans.count == 2)
+        #expect(text(await tools.call("type", ["text": "c"])).hasPrefix("typed 1 characters (bg)"))
         #expect(await actions(after: n) == [
-            .backgroundType("hi", pid: 41), .lendType("hi", pid: 41, window: 7),
-            .lendType("yo", pid: 41, window: 7), .lendFocus(try KeyCombo.parse("tab"), pid: 41, window: 7),
+            .menuShortcut(openLocation, pid: 60), .lendType("example.com/", pid: 60, window: 31), .lendType("ab", pid: 60, window: 31),
+            .backgroundType("c", pid: 60),
         ])
+        #expect(await desktop.loans.allSatisfy { $0 == .init(from: 99, to: 60, back: 99) })
+    }
+
+    /// Zen comes forward once it navigates, after a loan is over; only a return posted in the background is watched for that.
+    @Test func aReturnTypedWithTheAddressIsPostedAfterTheLoan() async {
+        let n = await press(openLocation, "cmd+l", in: zen)
+        #expect(text(await tools.call("type", ["text": "a.com\n"])).hasPrefix("typed 6 characters (restore)"))
+        #expect(await actions(after: n) == [
+            .menuShortcut(openLocation, pid: 60), .lendType("a.com", pid: 60, window: 31), .backgroundType("\n", pid: 60),
+        ])
+    }
+
+    /// Stopped partway, Claude types the rest: selecting the address again would erase the part already there.
+    @Test func theRestOfAnInterruptedAddressIsAddedNotReplaced() async {
+        let n = await press(openLocation, "cmd+l", in: zen)
+        let overlay = overlay
+        await desktop.onType { typed in
+            guard typed == 1 else { return }
+            await overlay.pause(true)
+            Task { try? await Task.sleep(for: .milliseconds(40)); await overlay.pause(false) }
+        }
+        #expect(await tools.call("type", ["text": "example.com/abc"]).isError)
+        #expect(!(await tools.call("type", ["text": "abc"]).isError))
+        #expect(await actions(after: n) == [
+            .menuShortcut(openLocation, pid: 60), .lendType("example.com/", pid: 60, window: 31), .backgroundType("abc", pid: 60),
+        ])
+    }
+
+    /// A loan refused before anything was typed leaves the address to replace on the next try.
+    @Test func anAddressNotTypedYetIsStillReplacedOnTheNextTry() async {
+        let n = await press(openLocation, "cmd+l", in: zen)
+        await desktop.allow(loans: 1)
+        #expect(await tools.call("type", ["text": "a.com"]).isError)
+        await desktop.allow(loans: .max)
+        _ = await tools.call("type", ["text": "a.com"])
+        #expect(await actions(after: n) == [.menuShortcut(openLocation, pid: 60), .lendType("a.com", pid: 60, window: 31)])
+    }
+
+    /// Anything done in between may have moved on from the address bar, whose text must then be left alone.
+    @Test(arguments: ["click", "key", "open_url"]) func anotherActionAfterCommandLLeavesTheAddressAlone(_ tool: String) async {
+        _ = await press(openLocation, "cmd+l", in: zen)
+        await desktop.set(browserWindow: zen)
+        let args: [String: JSONValue] = ["click": ["x": 100, "y": 100, "display": 2], "key": ["combo": "tab"], "open_url": ["url": "https://a.com"]][tool]!
+        #expect(!(await tools.call(tool, args).isError))
+        let n = await desktop.actions.count
+        _ = await tools.call("type", ["text": "hi"])
+        #expect(await actions(after: n) == [.backgroundType("hi", pid: 60)])
+    }
+
+    /// Finder's sheet drops input while Finder is inactive: it opens, is typed in and confirmed on loans, then Finder is as
+    /// quiet as before.
+    @Test(arguments: ["return", "esc"]) func theGoToFolderSheetIsWorkedOnLoans(_ closing: String) async throws {
+        let n = await press(goTo, "cmd+shift+g", in: finder)
+        #expect(text(await tools.call("type", ["text": "/usr"])).hasPrefix("typed 4 characters (restore)"))
+        let selectAll = try KeyCombo.parse("cmd+a")
+        await desktop.set(menu: [goTo, selectAll])
+        _ = await tools.call("key", ["combo": "cmd+a"])
+        _ = await tools.call("type", ["text": "/tmp"])
+        #expect(text(await tools.call("key", ["combo": .string(closing)])).hasPrefix("key \(closing) (restore)"))
+        #expect(text(await tools.call("type", ["text": "a"])).hasPrefix("typed 1 characters (bg)"))
+        #expect(await actions(after: n) == [
+            .lendType("/usr", pid: 70, window: 51), .lendFocus(selectAll, pid: 70, window: 51), .lendType("/tmp", pid: 70, window: 51),
+            .lendFocus(try KeyCombo.parse(closing), pid: 70, window: 51), .backgroundType("a", pid: 70),
+        ])
+        #expect(await desktop.loans.allSatisfy { $0 == .init(from: 99, to: 70, back: 99) })
+    }
+
+    @Test func aReturnTypedInTheGoToFolderSheetClosesItToo() async {
+        let n = await press(goTo, "cmd+shift+g", in: finder)
+        _ = await tools.call("type", ["text": "/tmp\n"])
+        _ = await tools.call("type", ["text": "a"])
+        #expect(await actions(after: n) == [.lendType("/tmp\n", pid: 70, window: 51), .backgroundType("a", pid: 70)])
+    }
+
+    /// Working in another app meanwhile doesn't leave Finder, or that app, borrowing focus.
+    @Test func anotherAppAfterGoToFolderIsTypedInQuietly() async {
+        _ = await press(goTo, "cmd+shift+g", in: finder)
+        let n = await clickIntoSafari()
+        _ = await tools.call("type", ["text": "hi"])
+        #expect(await actions(after: n) == [.backgroundType("hi", pid: 41)])
+    }
+
+    /// ⌘⇧G is Find Previous elsewhere.
+    @Test func commandShiftGOutsideFinderIsAnOrdinaryShortcut() async {
+        _ = await clickIntoSafari()
+        await desktop.set(menu: [goTo])
+        #expect(text(await tools.call("key", ["combo": "cmd+shift+g"])).contains("(ax-menu)"))
+        #expect(text(await tools.call("type", ["text": "hi"])).contains("(bg)"))
+        #expect(await desktop.loans.isEmpty)
+    }
+
+    @Test func otherShortcutsAndOtherAppsNeedNoLoanForTheirMenu() async throws {
+        _ = await clickIntoSafari()
+        await desktop.set(menu: [try KeyCombo.parse("cmd+r"), try KeyCombo.parse("cmd+shift+t"), try KeyCombo.parse("cmd+t")])
+        for combo in ["cmd+r", "cmd+shift+t"] {
+            #expect(text(await tools.call("key", ["combo": .string(combo)])).contains("(ax-menu)"))
+        }
+        await desktop.quiet(app: TargetApp(pid: 44, bundleID: "com.apple.Terminal", window: 9, bounds: safari.bounds), background: .changed)
+        _ = await tools.call("click", ["x": 100, "y": 100, "display": 2])
+        #expect(text(await tools.call("key", ["combo": "cmd+t"])).contains("(ax-menu)"))
+        #expect(await desktop.loans.isEmpty)
     }
 
     @Test func typingItsFieldShowsStaysInTheBackground() async {
@@ -649,14 +992,13 @@ struct TargetWindowTests {
         #expect(await desktop.fields[41] == "hi")
     }
 
-    /// Without a readable field, or when the chunk ends in a return that may send and clear it, nothing tells typing
-    /// that landed from typing that didn't: it is never typed twice.
-    @Test(arguments: [nil, "hi\n"] as [String?])
-    func typingThatCantBeCheckedIsNeverTypedTwice(_ text: String?) async {
+    /// A return may send the message and clear its field: the window's change still shows it landed.
+    @Test func typingThatSentAndClearedItsFieldIsVerifiedByTheScreen() async {
         let n = await clickIntoSafari()
-        await desktop.set(field: text == nil ? nil : "", of: 41, dropsPostedTyping: true)
-        _ = await tools.call("type", ["text": .string(text ?? "hi")])
-        #expect(await actions(after: n) == [.backgroundType(text ?? "hi", pid: 41)])
+        await desktop.set(field: "", of: 41)
+        await desktop.set(staleField: 41)
+        #expect(text(await tools.call("type", ["text": "hi\n"])).hasPrefix("typed 3 characters (bg),"))
+        #expect(await actions(after: n) == [.backgroundType("hi\n", pid: 41)])
     }
 
     /// the user works in another window of the app Claude's window belongs to (Chrome on both displays): keys go to
@@ -689,6 +1031,63 @@ struct TargetWindowTests {
         await desktop.set(keyWindow: 8, of: 41)
         _ = await tools.call("type", ["text": "hi"])
         #expect(await actions(after: n) == [.lendType("hi", pid: 41, window: 7)])
+    }
+
+    /// The new document of Claude's app, on the other display.
+    let newWindow = TargetApp(pid: 41, bundleID: "com.apple.Safari", window: 12, bounds: CGRect(x: 100, y: 100, width: 600, height: 400))
+    var newTarget: TargetWindow { TargetWindow(newWindow, in: [DisplayToolTests.main, DisplayToolTests.left]) }
+
+    /// Before, ⌘N left the target on the old document: the next typing raised it again and went into it.
+    @Test(arguments: [0, 120]) func typingAfterANewWindowGoesIntoItNotTheOldOne(_ appearsAfter: Int) async throws {
+        let n = await clickIntoSafari()
+        await desktop.set(keyWindow: 7, of: 41)
+        let new = try KeyCombo.parse("cmd+n")
+        await desktop.set(menu: [new])
+        await desktop.set(opens: newWindow, on: new, after: .milliseconds(appearsAfter))
+        #expect(text(await tools.call("key", ["combo": "cmd+n"])).hasPrefix("key cmd+n (ax-menu)"))
+        #expect(quiet.target == newTarget)
+        #expect(quiet.target?.displayID == 1)
+        _ = await tools.call("type", ["text": "hi"])
+        #expect(await actions(after: n) == [.menuShortcut(new, pid: 41), .backgroundType("hi", pid: 41)])
+        #expect(await desktop.loans.isEmpty)
+    }
+
+    @Test(arguments: [("return", false, 99), ("cmd+n", false, 99), ("cmd+n", true, 99), ("cmd+n", false, 41)] as [(String, Bool, Int32)])
+    func everyKeyRouteFollowsTheWindowItOpened(_ combo: String, _ foreground: Bool, _ front: Int32) async throws {
+        _ = await clickIntoSafari()
+        await desktop.focus(front)
+        await desktop.set(keyWindow: 7, of: 41)
+        await desktop.set(opens: newWindow, on: try KeyCombo.parse(combo))
+        _ = await tools.call("key", ["combo": .string(combo), "foreground": .bool(foreground)])
+        #expect(quiet.target == newTarget)
+    }
+
+    /// The user is in another window of Claude's app: the user's window gets focus back after the loan and never becomes Claude's, but the
+    /// one Claude opened does.
+    @Test func hisOwnWindowOfTheSameAppNeverBecomesTheTarget() async throws {
+        _ = await clickIntoSafari()
+        await desktop.focus(41)
+        await desktop.set(keyWindow: 8, of: 41)
+        for combo in ["down", "cmd+w"] {
+            _ = await tools.call("key", ["combo": .string(combo)])
+            #expect(quiet.target == safariTarget)
+        }
+        let new = try KeyCombo.parse("cmd+n")
+        await desktop.set(opens: newWindow, on: new)
+        _ = await tools.call("key", ["combo": "cmd+n"])
+        #expect(quiet.target == newTarget)
+        let n = await desktop.actions.count
+        _ = await tools.call("type", ["text": "hi"])
+        #expect(await actions(after: n) == [.lendType("hi", pid: 41, window: 12)])
+    }
+
+    /// Focus names a window the window list doesn't show yet: `refresh` answers with the old one, which stays the target.
+    @Test func aFocusedWindowNotOnScreenIsNotFollowed() async throws {
+        _ = await clickIntoSafari()
+        await desktop.set(keyWindow: 7, of: 41)
+        await desktop.set(opens: newWindow, on: try KeyCombo.parse("return"), listed: safari)
+        _ = await tools.call("key", ["combo": "return"])
+        #expect(quiet.target == safariTarget)
     }
 
     @Test func aTargetWindowBelongsToTheDisplayHoldingMostOfIt() {
@@ -750,6 +1149,52 @@ struct MenuShortcutTests {
     }
 }
 
+/// Which window input at a point belongs to, from the window list.
+struct WindowUnderPointTests {
+    let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
+    let point = CGPoint(x: 700, y: 500)
+    var zen: ListedWindow { ListedWindow(pid: 60, number: 31, layer: 0, bounds: CGRect(x: 0, y: 33, width: 1512, height: 949)) }
+    var magnet: ListedWindow { ListedWindow(pid: 88, number: 5, layer: 25, bounds: screen) }
+
+    func target(_ windows: [ListedWindow], at point: CGPoint? = nil, hit: Int32? = 60) -> UInt32? {
+        ListedWindow.target(at: point ?? self.point, in: windows, stardive: [7], hit: { hit })?.number
+    }
+
+    /// Magnet keeps an invisible window over the whole display at layer 25; Accessibility looks straight through it.
+    @Test(arguments: [60, nil] as [Int32?]) func anInvisibleOverlayIsLookedThrough(_ hit: Int32?) {
+        #expect(target([magnet, zen], hit: hit) == 31)
+    }
+
+    /// The Dock, a palette or a floating panel is really there: input at it must not reach the window it covers.
+    @Test func anOverlayAccessibilityFindsAtThePointIsNoWindow() {
+        let dock = ListedWindow(pid: 12, number: 6, layer: 20, bounds: screen)
+        #expect(target([magnet, dock, zen], hit: 12) == nil)
+        #expect(target([magnet, dock, zen], hit: 60) == 31)
+    }
+
+    @Test(arguments: [101, 102, 1000]) func anOpenMenuOnTopIsNoWindow(_ layer: Int) {
+        let menu = ListedWindow(pid: 60, number: 9, layer: layer, bounds: CGRect(x: 600, y: 400, width: 200, height: 300))
+        #expect(target([magnet, menu, zen]) == nil)
+        #expect(target([magnet, menu, zen], at: CGPoint(x: 100, y: 100)) == 31)
+    }
+
+    @Test func seeThroughWindowsAndStardivesOwnDontCount() {
+        #expect(target([ListedWindow(pid: 9, number: 2, layer: 101, alpha: 0.01, bounds: screen), zen]) == 31)
+        #expect(target([ListedWindow(pid: 9, number: 2, layer: 0, alpha: 0, bounds: screen), zen]) == 31)
+        #expect(target([ListedWindow(pid: 7, number: 2, layer: 1000, bounds: screen), zen]) == 31)
+        #expect(target([ListedWindow(pid: 7, number: 2, layer: 0, bounds: screen), zen]) == 31)
+    }
+
+    @Test func theTopmostNormalWindowWins() {
+        let mail = ListedWindow(pid: 50, number: 40, layer: 0, bounds: CGRect(x: 600, y: 400, width: 300, height: 300))
+        #expect(target([magnet, mail, zen]) == 40)
+        #expect(target([magnet, mail, zen], at: CGPoint(x: 100, y: 100)) == 31)
+        #expect(target([magnet, mail]) == 40)
+        #expect(target([magnet, mail], at: CGPoint(x: 100, y: 100)) == nil)
+        #expect(target([ListedWindow(pid: 3, number: 1, layer: -20, bounds: screen)]) == nil)
+    }
+}
+
 /// A loan of the user's pointer or focus falls between the user's bursts and hands focus back to the app the user was in.
 struct FocusLoanTests {
     let menu = CGRect(x: 10, y: 10, width: 200, height: 300)
@@ -771,6 +1216,81 @@ struct FocusLoanTests {
     final class Focus: @unchecked Sendable {
         var pid: Int32?
         var forced = 0
+    }
+
+    /// The system's focus: `obeys` apps come forward when asked, others only when forced, each after `lag` looks.
+    final class System: FocusSystem, @unchecked Sendable {
+        var focused: Int32 = 99
+        var keys: [Int32: UInt32] = [41: 7]
+        var raisable: Set<UInt32> = [7, 8]
+        var obeys = true, yields = true
+        var lag = 0
+        var pending: (() -> Void)?
+        var log: [String] = []
+
+        func settle() {
+            guard pending != nil else { return }
+            if lag > 0 { lag -= 1 } else { pending?(); pending = nil }
+        }
+        func hasFocus(_ pid: Int32) -> Bool { settle(); return focused == pid }
+        func keyWindow(of pid: Int32) -> UInt32? { settle(); return keys[pid] }
+        func activate(_ pid: Int32) { log.append("activate \(pid)"); if obeys { pending = { self.focused = pid } } }
+        func forceFrontmost(_ pid: Int32) { log.append("force \(pid)"); if yields { pending = { self.focused = pid } } }
+        func raise(_ window: UInt32, of pid: Int32) -> Bool {
+            log.append("raise \(window)")
+            guard raisable.contains(window) else { return false }
+            pending = { self.keys[pid] = window }
+            return true
+        }
+    }
+
+    /// `wait` is long unless the test needs it to run out: a loaded machine sleeps late.
+    func take(_ system: System, window: UInt32? = 7, wait: Duration = .seconds(10)) async -> FocusLoan.Taken {
+        await FocusLoan.take(41, window: window, within: wait, poll: .milliseconds(1), system)
+    }
+
+    /// Input may only follow once the app really has focus: posted sooner, an inactive Zen swallows it.
+    @Test func takingFocusReturnsOnlyOnceTheAppHasIt() async {
+        let system = System()
+        system.lag = 5
+        #expect(await take(system) == .focused)
+        #expect(system.focused == 41)
+        #expect(system.log == ["activate 41"])
+    }
+
+    @Test func focusAlreadyThereIsLeftAlone() async {
+        let system = System()
+        system.focused = 41
+        #expect(await take(system) == .focused)
+        #expect(system.log.isEmpty)
+    }
+
+    @Test func anIgnoredActivationIsForced() async {
+        let system = System()
+        system.obeys = false
+        #expect(await take(system, wait: .milliseconds(30)) == .focused)
+        #expect(system.log == ["activate 41", "force 41"])
+    }
+
+    @Test func anAppThatNeverComesForwardSaysSo() async {
+        let system = System()
+        (system.obeys, system.yields) = (false, false)
+        #expect(await take(system, wait: .milliseconds(20)) == .refused)
+    }
+
+    /// Two windows of one app: the one clicked is brought forward, whether or not the app already has focus.
+    @Test(arguments: [41, 99] as [Int32]) func anotherWindowOfTheAppIsRaised(_ focused: Int32) async {
+        let system = System()
+        system.focused = focused
+        #expect(await take(system, window: 8) == .focused)
+        #expect(system.keys[41] == 8)
+        #expect(system.log.last == "raise 8")
+    }
+
+    @Test func aWindowThatCantBeRaisedSaysSo() async {
+        let system = System()
+        #expect(await take(system, window: 12) == .otherWindow)
+        #expect(await take(system, window: nil) == .focused)
     }
 
     @Test func aRefusedReactivationIsForced() async {
@@ -797,6 +1317,29 @@ struct FocusLoanTests {
         #expect(!took)
     }
 
+    /// `fronts`: who has focus at each look after `open -g` opened app 41, the user having been in 99. Returns the looks at which
+    /// focus was given back.
+    func opening(_ fronts: [Int32?], from saved: Int32? = 99) async throws -> [Int] {
+        var (look, given) = (0, [Int]())
+        try await FocusLoan.watchOpening(from: saved, poll: .milliseconds(1), focused: { fronts[look] }, isOpened: { $0 == 41 },
+                                         giveBack: { given.append(look) }, done: { _ in look += 1; return look == fronts.count })
+        return given
+    }
+
+    /// open_url and open_app: a browser that comes forward for its link gives focus back, whenever it does.
+    @Test func anOpenedAppThatComesForwardGivesFocusBackOnce() async throws {
+        #expect(try await opening([41, 99, 99]) == [0])
+        #expect(try await opening([99, 99, 41, 99]) == [2])
+        #expect(try await opening([99, 41, 99, 41, 41]) == [1], "the second time is the user")
+    }
+
+    @Test func openingLeavesFocusAloneUnlessTheOpenedAppTookIt() async throws {
+        #expect(try await opening([99, 99, 99]).isEmpty)
+        #expect(try await opening([99, 55, 55]).isEmpty, "the user switched to another app himself")
+        #expect(try await opening([nil, 99]).isEmpty)
+        #expect(try await opening([41, 41], from: 41).isEmpty, "the user was in it already")
+    }
+
     @Test func focusGoesBackOnlyToTheAppHeLeftWhenItLostIt() {
         #expect(FocusLoan.shouldRestore(saved: 99, front: 41, stardive: [7], running: true))
         #expect(!FocusLoan.shouldRestore(saved: 99, front: 99, stardive: [7], running: true))
@@ -804,6 +1347,17 @@ struct FocusLoanTests {
         #expect(!FocusLoan.shouldRestore(saved: 7, front: 41, stardive: [7], running: true))
         #expect(!FocusLoan.shouldRestore(saved: nil, front: 41, stardive: [7], running: true))
         #expect(FocusLoan.shouldRestore(saved: 99, front: nil, stardive: [7], running: true))
+        #expect(!FocusLoan.shouldRestore(saved: 99, front: 7, stardive: [7], running: true), "Stardive's panel is catching the user's words")
+    }
+
+    /// Stardive's keys and clicks count in the system's idle clocks too: its own last one must not hold up its next loan.
+    @Test func stardivesOwnInputIsNotHisTyping() async throws {
+        #expect(PointerLoan.idle(last: 0.02, own: 0.02) == .infinity)
+        #expect(PointerLoan.idle(last: 0.02, own: 0.03) == .infinity)
+        #expect(PointerLoan.idle(last: 0.05, own: nil) == 0.05)
+        #expect(PointerLoan.idle(last: 0.05, own: 0.3) == 0.05, "the user typed after it")
+        #expect(PointerLoan.idle(last: 0.2, own: 0.05) == 0.2, "the system didn't count it")
+        #expect(try await PointerLoan.awaitPause(within: .milliseconds(30), poll: .milliseconds(1)) { PointerLoan.idle(last: 0.02, own: 0.02) })
     }
 
     @Test func anIdleUserLendsAtOnce() async throws {

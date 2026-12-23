@@ -145,6 +145,7 @@ struct LiveDesktop: Desktop {
         case .middle: (.otherMouseDown, .otherMouseUp, .center)
         }
         try await borrowingPointer(keepingMenusOpen: true) {
+            try await focusWindow(at: point)
             try post(mouse: .mouseMoved, at: point, button: cgButton)
             try await Task.sleep(for: Self.dwell)
             for n in 1...count {
@@ -155,6 +156,17 @@ struct LiveDesktop: Desktop {
         }
     }
 
+    /// Gives the window under `point` focus before a click or drag there. An app may take the press that activates its
+    /// window as only that (Gecko does), and handing focus back would then undo the one thing it did. An app that won't
+    /// come forward gets the input anyway. Nothing to do under a menu: activating anything would close it.
+    private func focusWindow(at point: CGPoint) async throws {
+        guard let target = await app(at: point) else { return }
+        _ = await FocusLoan.take(target.pid, window: target.window, LiveFocus())
+        if let now = await app(at: point), now.window != target.window {
+            throw DesktopError("another window came to the front at that point; take a screenshot and try again")
+        }
+    }
+
     /// How long the borrowed pointer rests on its target before the input, so hover-driven UI sees it arrive.
     static let dwell: Duration = .milliseconds(20)
 
@@ -162,17 +174,17 @@ struct LiveDesktop: Desktop {
     /// does, so the user's own drag or selection is never cut, and waits (briefly) for a gap in the user's typing and clicking. Then puts
     /// the pointer back where the user left it and moves it there once, so hover state at the target clears, and gives focus
     /// back to the app the user was in if the input took it, unless (`keepingMenusOpen`, for a click) the click left a menu of
-    /// the app it went to open: reactivating the user's app would close it before Claude's next click. Events from
-    /// `privateSource` never stall the user's mouse.
+    /// the app it went to open: reactivating the user's app would close it before Claude's next click. Focus the user took back himself
+    /// (`FocusLoan.Lost`) stays where the user put it. Events from `privateSource` never stall the user's mouse.
     private func borrowingPointer(keepingMenusOpen: Bool = false, _ body: () async throws -> Void) async throws {
         let buttons: [CGMouseButton] = [.left, .right, .center]
         try await PointerLoan.awaitRelease {
             buttons.contains { CGEventSource.buttonState(.hidSystemState, button: $0) }
         }
         try await PointerLoan.awaitPause {
-            min(CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown),
-                CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .leftMouseDown),
-                CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .rightMouseDown))
+            [CGEventType.keyDown, .leftMouseDown, .rightMouseDown].map {
+                PointerLoan.idle(last: CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0), own: OwnInput.age(of: $0))
+            }.min()!
         }
         let saved = CGEvent(source: nil)?.location
         let savedApp = Self.focusedPID()
@@ -189,6 +201,7 @@ struct LiveDesktop: Desktop {
             CGAssociateMouseAndMouseCursorPosition(1)
             try? post(mouse: .mouseMoved, at: saved, button: .left)
         }
+        if let lost = failure as? FocusLoan.Lost { throw lost }
         let front = Self.focusedPID()
         if !(keepingMenusOpen && front != savedApp && FocusLoan.menuOpen(by: front, in: Self.listedWindows())) {
             await giveFocusBack(to: savedApp)
@@ -210,13 +223,14 @@ struct LiveDesktop: Desktop {
     }
 
     /// Every on-screen window, any layer, as the menu check reads them.
-    private static func listedWindows() -> [FocusLoan.ListedWindow] {
+    private static func listedWindows() -> [ListedWindow] {
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         return list.compactMap { w in
             guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, let layer = w[kCGWindowLayer as String] as? Int,
                   let dict = w[kCGWindowBounds as String] as? NSDictionary, let bounds = CGRect(dictionaryRepresentation: dict)
             else { return nil }
-            return FocusLoan.ListedWindow(pid: pid, layer: layer, alpha: w[kCGWindowAlpha as String] as? Double ?? 1, bounds: bounds)
+            return ListedWindow(pid: pid, number: w[kCGWindowNumber as String] as? UInt32 ?? 0, layer: layer,
+                                alpha: w[kCGWindowAlpha as String] as? Double ?? 1, bounds: bounds)
         }
     }
 
@@ -237,14 +251,8 @@ struct LiveDesktop: Desktop {
     func frontmostPID() async -> Int32? { Self.focusedPID() }
 
     func press(at point: CGPoint) async -> Bool {
-        let systemWide = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(systemWide, 0.5)
-        var hit: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &hit) == .success, var element = hit else {
-            return false
-        }
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(element, &pid) == .success, !isStardive(pid) else { return false }
+        guard let hit = Self.hit(at: point), !isStardive(hit.pid) else { return false }
+        var element = hit.element
         AXUIElementSetMessagingTimeout(element, 0.5)
         if let role = WindowAX.role(element), AXPress.labels.contains(role), let parent = WindowAX.parent(element) {
             element = parent
@@ -256,17 +264,23 @@ struct LiveDesktop: Desktop {
     }
 
     func app(at point: CGPoint) async -> TargetApp? {
-        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        for w in list {
-            guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, !isStardive(pid),
-                  let dict = w[kCGWindowBounds as String] as? NSDictionary, let bounds = CGRect(dictionaryRepresentation: dict),
-                  bounds.contains(point), (w[kCGWindowAlpha as String] as? Double ?? 1) > 0
-            else { continue }
-            // A menu, popover, panel or the Dock on top: only the real pointer reaches it reliably.
-            guard w[kCGWindowLayer as String] as? Int == 0, let number = w[kCGWindowNumber as String] as? UInt32 else { return nil }
-            return TargetApp(pid: pid, bundleID: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier, window: number, bounds: bounds)
+        ListedWindow.target(at: point, in: Self.listedWindows(), stardive: Set([getpid(), stardivePID].compactMap { $0 })) {
+            Self.hit(at: point)?.pid
+        }.map {
+            TargetApp(pid: $0.pid, bundleID: NSRunningApplication(processIdentifier: $0.pid)?.bundleIdentifier, window: $0.number, bounds: $0.bounds)
         }
-        return nil
+    }
+
+    /// The element Accessibility finds at `point`, and its app: click-through windows don't count.
+    private static func hit(at point: CGPoint) -> (element: AXUIElement, pid: pid_t)? {
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.5)
+        var hit: AXUIElement?
+        var pid: pid_t = 0
+        guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &hit) == .success, let hit,
+              AXUIElementGetPid(hit, &pid) == .success
+        else { return nil }
+        return (hit, pid)
     }
 
     /// Into the window under the point, frontmost or not. The events name that window (field 51) and carry the point
@@ -310,12 +324,7 @@ struct LiveDesktop: Desktop {
 
     /// Gives the text input at `point` Accessibility focus; anything else is left alone.
     private static func focusTextInput(at point: CGPoint, pid: pid_t) {
-        let systemWide = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(systemWide, 0.5)
-        var hit: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &hit) == .success, let element = hit else { return }
-        var owner: pid_t = 0
-        guard AXUIElementGetPid(element, &owner) == .success, owner == pid,
+        guard let (element, owner) = hit(at: point), owner == pid,
               AXPress.isTextInput(role: WindowAX.role(element), subrole: WindowAX.subrole(element))
         else { return }
         AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
@@ -335,13 +344,37 @@ struct LiveDesktop: Desktop {
 
     /// Straight into `pid`'s focused field: the keys never pass through the frontmost app, so the user's keyboard stays the user's.
     func backgroundType(_ text: String, to pid: Int32) async throws -> Bool {
-        try await type(text, to: pid)
+        try await keepingFocus(from: pid, when: Self.endsInReturn(text)) { try await type(text, to: pid) }
         return true
     }
 
+    func backgroundType(_ text: String, in window: TargetWindow, probe: Duration) async throws -> BackgroundOutcome {
+        guard let display = window.displayID else { return .skipped }
+        return try await changes.probe(display: display, focus: Self.cells(of: window.bounds, on: display), target: nil,
+                                       points: CGDisplayBounds(display).size, scale: Self.scale(of: display), within: probe) {
+            try await keepingFocus(from: window.pid, when: Self.endsInReturn(text)) { try await type(text, to: window.pid) }
+        }
+    }
+
     func backgroundKey(_ combo: KeyCombo, to pid: Int32) async throws -> Bool {
-        try key(combo, to: pid)
+        try await keepingFocus(from: pid, when: combo.isReturn) { try key(combo, to: pid) }
         return true
+    }
+
+    private static func endsInReturn(_ text: String) -> Bool { text.last?.isNewline == true }
+
+    /// How long an app gets to come forward by itself after a return posted to it in the background.
+    static let selfActivation: Duration = .milliseconds(300)
+
+    /// Runs `post`, input for `pid` alone. When it holds a return (`mayActivate`) the app may bring itself forward, as Zen
+    /// does once its address bar navigates: focus then goes back to the app the user was in.
+    private func keepingFocus(from pid: pid_t, when mayActivate: Bool, _ post: () async throws -> Void) async throws {
+        let saved = mayActivate ? Self.focusedPID() : nil
+        try await post()
+        guard let saved, saved != pid else { return }
+        if await FocusLoan.holds(within: Self.selfActivation, poll: .milliseconds(20), { Self.focusedPID() == pid }) {
+            await giveFocusBack(to: saved)
+        }
     }
 
     func pressMenuShortcut(_ combo: KeyCombo, in pid: Int32) async -> Bool {
@@ -351,48 +384,39 @@ struct LiveDesktop: Desktop {
         return AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
     }
 
-    /// `pid` takes focus (in `window`, raised and made its key window) for the input, then the app the user was in gets it
+    /// `pid` takes focus (in `window`, raised and made its key window) for `body`, then the app the user was in gets it
     /// back; when the user was in another window of `pid` itself, that window is raised and made key again.
-    func lendFocus(to pid: Int32, window: UInt32?, for input: LentInput) async throws {
+    func lendFocus(to pid: Int32, window: UInt32?, _ body: @Sendable () async throws -> Void) async throws {
         try await borrowingPointer {
             let theirs = Self.focusedPID() == pid ? WindowAX.focusedWindow(pid: pid) : nil
-            defer {
+            func giveWindowBack() {
                 if let theirs, let window, WindowAX.id(of: theirs) != window { WindowAX.raise(theirs, pid: pid) }
             }
-            if Self.focusedPID() != pid {
-                if NSRunningApplication(processIdentifier: pid)?.activate() != true { WindowAX.setFrontmost(pid: pid) }
-                try await Self.wait { Self.focusedPID() == pid }
-                guard Self.focusedPID() == pid else { throw DesktopError("couldn't give that app focus for the input") }
-            }
-            if let window, Self.keyWindow(of: pid) != window {
-                guard let element = WindowAX.window(pid: pid, id: window) else {
-                    throw DesktopError("couldn't find Claude's window to give it focus; click into it first")
+            do {
+                switch await FocusLoan.take(pid, window: window, within: .milliseconds(250), LiveFocus()) {
+                case .focused: break
+                case .refused: throw DesktopError("couldn't give that app focus for the input")
+                case .otherWindow: throw DesktopError("couldn't bring Claude's window forward for the input; click into it first")
                 }
-                WindowAX.raise(element, pid: pid)
-                try await Self.wait { Self.keyWindow(of: pid) == window }
-                guard Self.keyWindow(of: pid) == window else { throw DesktopError("couldn't bring Claude's window forward for the input") }
+                try await body()
+                try await Task.sleep(for: Self.dwell)
+            } catch {
+                if !(error is FocusLoan.Lost) { giveWindowBack() }
+                throw error
             }
-            switch input {
-            case .type(let text): try await type(text, to: nil)
-            case .key(let combo): try key(combo, to: nil)
-            }
-            try await Task.sleep(for: Self.dwell)
-        }
-    }
-
-    /// Polls `done` for up to half a second.
-    private static func wait(_ done: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .milliseconds(500)
-        while !done(), ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(20))
+            giveWindowBack()
         }
     }
 
     func focusedWindow(of pid: Int32) async -> UInt32? { Self.keyWindow(of: pid) }
 
-    /// `pid`'s focused window by number, through Accessibility; else its frontmost on-screen normal window.
+    /// `pid`'s focused window by number, through Accessibility; else its frontmost on-screen normal window. A sheet counts as
+    /// the window it hangs from: that is the one that can be raised, and its keys go to the sheet.
     static func keyWindow(of pid: pid_t) -> UInt32? {
-        if let element = WindowAX.focusedWindow(pid: pid), let id = WindowAX.id(of: element) { return id }
+        if let element = WindowAX.focusedWindow(pid: pid) {
+            let host = WindowAX.role(element) == kAXSheetRole as String ? WindowAX.parent(element) : nil
+            if let id = WindowAX.id(of: host ?? element) { return id }
+        }
         return windowList().first { $0[kCGWindowOwnerPID as String] as? pid_t == pid }?[kCGWindowNumber as String] as? UInt32
     }
 
@@ -446,6 +470,7 @@ struct LiveDesktop: Desktop {
 
     func drag(from start: CGPoint, to end: CGPoint) async throws {
         try await borrowingPointer {
+            try await focusWindow(at: start)
             try post(mouse: .mouseMoved, at: start, button: .left)
             try await Task.sleep(for: Self.dwell)
             try post(mouse: .leftMouseDown, at: start, button: .left)
@@ -459,12 +484,34 @@ struct LiveDesktop: Desktop {
         }
     }
 
-    /// `open -g`: launches or reopens the app without bringing it forward, so the user's keyboard focus stays where it is.
-    /// (This process has no AppKit run loop for NSWorkspace's completion handlers; `open` needs none.)
+    /// An app with a window on screen needs no opening: even `open -g` brings a running app forward. Any other is launched
+    /// or reopened with `open -g`, and if it comes forward while its window appears, focus goes back to the app the user was in,
+    /// once: a second time would be the user. (This process has no AppKit run loop for NSWorkspace's completion handlers; `open`
+    /// needs none.)
     func openApp(_ name: String) async throws {
-        guard try Self.open(["-g", "-a", name]) else { throw DesktopError("no app named \(name)") }
-        try await Task.sleep(for: .milliseconds(800))
+        if await window(ofApp: name, title: nil, within: .zero) != nil { return }
+        try await openKeepingFocus(["-g", "-a", name], named: name.lowercased(), failure: "no app named \(name)") {
+            await window(ofApp: name, title: nil, within: .zero) != nil
+        }
     }
+
+    /// Runs `open` with `arguments`, then waits for the window of the app it opens (`isShown`), handing focus back if that
+    /// app, which goes by `name`, comes forward meanwhile.
+    private func openKeepingFocus(_ arguments: [String], named name: String?, failure: String,
+                                  until isShown: () async -> Bool) async throws {
+        let saved = Self.focusedPID()
+        guard try Self.open(arguments) else { throw DesktopError(failure) }
+        try await FocusLoan.watchOpening(from: saved, focused: Self.focusedPID, isOpened: { pid in
+            name.map(Self.names(of: pid).contains) ?? false
+        }, giveBack: { await giveFocusBack(to: saved) }, done: { elapsed in
+            if elapsed >= Self.launchWait { return true }
+            guard elapsed >= .milliseconds(800) else { return false }
+            return await isShown()
+        })
+    }
+
+    /// How long a cold launch gets to show its first window.
+    private static let launchWait: Duration = .milliseconds(2500)
 
     private static func open(_ arguments: [String]) throws -> Bool {
         let process = Process()
@@ -479,24 +526,35 @@ struct LiveDesktop: Desktop {
     /// runs as "Code"), whatever the case. Each pid's app is looked up fresh: this process's NSWorkspace list of running
     /// apps never updates.
     func window(ofApp app: String, title: String?) async -> TargetApp? {
+        await window(ofApp: app, title: title, within: Self.launchWait)
+    }
+
+    private func window(ofApp app: String, title: String?, within wait: Duration) async -> TargetApp? {
         let wanted = app.lowercased()
-        return await firstWindow(title: title) { w, names in
+        return await firstWindow(title: title, within: wait) { w, names in
             (w[kCGWindowOwnerName as String] as? String)?.lowercased() == wanted || names.contains(wanted)
         }
     }
 
     /// The URL's handler app, by bundle id.
     func window(forURL url: URL) async -> TargetApp? {
-        guard let handler = NSWorkspace.shared.urlForApplication(toOpen: url),
-              let id = Bundle(url: handler)?.bundleIdentifier?.lowercased()
-        else { return nil }
-        return await firstWindow(title: nil) { _, names in names.contains(id) }
+        await window(forURL: url, within: Self.launchWait)
+    }
+
+    private func window(forURL url: URL, within wait: Duration) async -> TargetApp? {
+        guard let id = Self.handlerID(of: url) else { return nil }
+        return await firstWindow(title: nil, within: wait) { _, names in names.contains(id) }
+    }
+
+    /// The bundle id, lowercased, of the app that opens `url`.
+    private static func handlerID(of url: URL) -> String? {
+        NSWorkspace.shared.urlForApplication(toOpen: url).flatMap { Bundle(url: $0)?.bundleIdentifier?.lowercased() }
     }
 
     /// The frontmost on-screen window `matches` (given the window and its app's lowercased names and bundle id), titled
-    /// `title` when given; a cold launch gets 2.5 s to show its first window.
-    private func firstWindow(title: String?, _ matches: ([String: Any], Set<String>) -> Bool) async -> TargetApp? {
-        let deadline = ContinuousClock.now + .milliseconds(2500)
+    /// `title` when given, looking for up to `wait`.
+    private func firstWindow(title: String?, within wait: Duration, _ matches: ([String: Any], Set<String>) -> Bool) async -> TargetApp? {
+        let deadline = ContinuousClock.now + wait
         while true {
             var names: [pid_t: Set<String>] = [:]
             let mine = Self.windowList().filter { w in
@@ -564,10 +622,12 @@ struct LiveDesktop: Desktop {
         return nil
     }
 
-    /// `open -g`: the URL opens in its app without bringing it forward.
+    /// `open -g`: the URL opens in its app without bringing it forward. A browser may come forward all the same: focus then
+    /// goes back to the app the user was in, as for `openApp`.
     func openURL(_ url: URL) async throws {
-        guard try Self.open(["-g", url.absoluteString]) else { throw DesktopError("could not open url") }
-        try await Task.sleep(for: .milliseconds(800))
+        try await openKeepingFocus(["-g", url.absoluteString], named: Self.handlerID(of: url), failure: "could not open url") {
+            await window(forURL: url, within: .zero) != nil
+        }
     }
 
     private func post(mouse type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int = 1) throws {
@@ -586,7 +646,38 @@ struct LiveDesktop: Desktop {
     /// Tags `event` and posts it to `pid` alone, or (nil) at the HID level as if the user pressed it.
     private func tagAndPost(_ event: CGEvent, to pid: pid_t? = nil) {
         event.setIntegerValueField(.eventSourceUserData, value: stardiveEventTag)
-        if let pid { event.postToPid(pid) } else { event.post(tap: .cghidEventTap) }
+        if let pid { return event.postToPid(pid) }
+        event.post(tap: .cghidEventTap)
+        OwnInput.posted(event.type)
+    }
+}
+
+/// When this process last posted each kind of event as if the user had: the system's idle clocks count those as the user's.
+enum OwnInput {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var last: [CGEventType: TimeInterval] = [:]
+
+    static func posted(_ type: CGEventType) {
+        lock.withLock { last[type] = ProcessInfo.processInfo.systemUptime }
+    }
+
+    /// Seconds since the last one of `type`.
+    static func age(of type: CGEventType) -> TimeInterval? {
+        lock.withLock { last[type] }.map { ProcessInfo.processInfo.systemUptime - $0 }
+    }
+}
+
+struct LiveFocus: FocusSystem {
+    func hasFocus(_ pid: Int32) -> Bool { LiveDesktop.focusedPID() == pid && WindowAX.isFrontmost(pid: pid) != false }
+    func keyWindow(of pid: Int32) -> UInt32? { LiveDesktop.keyWindow(of: pid) }
+    func activate(_ pid: Int32) {
+        if NSRunningApplication(processIdentifier: pid)?.activate() != true { forceFrontmost(pid) }
+    }
+    func forceFrontmost(_ pid: Int32) { WindowAX.setFrontmost(pid: pid) }
+    func raise(_ window: UInt32, of pid: Int32) -> Bool {
+        guard let element = WindowAX.window(pid: pid, id: window) else { return false }
+        WindowAX.raise(element, pid: pid)
+        return true
     }
 }
 
@@ -705,6 +796,13 @@ enum WindowAX {
         AXUIElementPerformAction(window, kAXRaiseAction as CFString)
         AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute as CFString, window)
+    }
+
+    /// Whether `pid`'s app says it is the active one; nil when it doesn't answer.
+    static func isFrontmost(pid: pid_t) -> Bool? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        return value(app, kAXFrontmostAttribute) as? Bool
     }
 
     /// Brings `pid` forward through Accessibility, for when NSRunningApplication.activate is refused.

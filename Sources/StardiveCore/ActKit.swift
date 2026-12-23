@@ -67,9 +67,9 @@ public enum ActKit {
         return data
 
     def screenshot(): return act("screenshot")
-    def click(x, y, button="left", count=1): return act("click", x=x, y=y, button=button, count=count)
-    def type(text): return act("type", text=text)
-    def key(combo): return act("key", combo=combo)
+    def click(x, y, button="left", count=1, foreground=False): return act("click", x=x, y=y, button=button, count=count, foreground=foreground)
+    def type(text, foreground=False): return act("type", text=text, foreground=foreground)
+    def key(combo, foreground=False): return act("key", combo=combo, foreground=foreground)
     def scroll(x, y, direction, amount=5): return act("scroll", x=x, y=y, direction=direction, amount=amount)
     def drag(from_x, from_y, to_x, to_y): return act("drag", from_x=from_x, from_y=from_y, to_x=to_x, to_y=to_y)
     def open_app(name): return act("open_app", name=name)

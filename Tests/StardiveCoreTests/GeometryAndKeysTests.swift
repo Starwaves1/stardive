@@ -43,6 +43,13 @@ struct KeyComboTests {
         #expect(try KeyCombo.parse("ctrl + down") == KeyCombo(keyCode: 125, flags: .maskControl))
     }
 
+    @Test func knowsReturnAndTheShortcutsThatChangeWindows() throws {
+        #expect(try KeyCombo.parse("return").isReturn && KeyCombo(keyCode: 76).isReturn)
+        #expect(try !KeyCombo.parse("tab").isReturn)
+        for combo in ["cmd+n", "cmd+shift+n", "cmd+w", "cmd+t", "cmd+`"] { #expect(try KeyCombo.parse(combo).changesWindow) }
+        for combo in ["n", "ctrl+n", "cmd+a", "cmd+c", "return"] { #expect(try !KeyCombo.parse(combo).changesWindow) }
+    }
+
     @Test func rejectsNonsense() {
         #expect(throws: KeyCombo.ParseError.empty) { try KeyCombo.parse("") }
         #expect(throws: KeyCombo.ParseError.modifiersOnly) { try KeyCombo.parse("cmd+shift") }

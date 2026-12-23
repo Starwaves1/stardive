@@ -18,6 +18,8 @@ case "sandbox-settings":
     print(String(decoding: ClaudeCommand.scriptSettings.lineData, as: UTF8.self), terminator: "")
 case "settle-bench":
     await SettleBenchCommand.run(Array(arguments.dropFirst()))
+case "cursor-tour":
+    CursorTourCommand.run(Array(arguments.dropFirst()))
 case "overlay-test":
     OverlayTestCommand.run(Array(arguments.dropFirst()))
 case let command? where !command.hasPrefix("-"):

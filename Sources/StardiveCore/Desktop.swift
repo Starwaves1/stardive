@@ -41,13 +41,14 @@ public protocol Desktop: Sendable {
     func settle(display: UInt32, focus: CGRect?) async -> Settler.Outcome
     /// Changes a window and returns it as read back afterwards.
     func change(window app: String, title: String?, _ change: WindowChange) async throws -> WindowInfo
-    /// Borrows the user's pointer for the click and puts it back where the user left it. Works in every app.
+    /// Borrows the user's pointer for the click and puts it back where the user left it, activating the clicked window first: an
+    /// inactive one may take a click only as "come forward". Works in every app.
     func click(at point: CGPoint, button: MouseButton, count: Int) async throws
     func type(_ text: String) async throws
     func key(_ combo: KeyCombo) async throws
     /// Borrows the user's pointer for the scroll and puts it back.
     func scroll(at point: CGPoint, dx: Int, dy: Int) async throws
-    /// Borrows the user's pointer for the drag and puts it back.
+    /// Borrows the user's pointer for the drag and puts it back, activating the window it starts in first, as `click` does.
     func drag(from start: CGPoint, to end: CGPoint) async throws
     /// Presses the native control (button, checkbox, menu item…) at `point` through Accessibility, leaving the pointer
     /// and focus alone. False when nothing pressable is there.
@@ -59,7 +60,7 @@ public protocol Desktop: Sendable {
     func backgroundClick(at point: CGPoint, count: Int, in app: TargetApp, display: UInt32, probe: Duration) async throws -> BackgroundOutcome
     /// Posts a scroll to `app` alone (pointer untouched) and says whether `display` changed within `probe`.
     func backgroundScroll(at point: CGPoint, dx: Int, dy: Int, in app: TargetApp, display: UInt32, probe: Duration) async throws -> BackgroundOutcome
-    /// Opens (launches or reopens) an app without taking the user's keyboard focus.
+    /// Opens (launches or reopens) an app without taking the user's keyboard focus. One with a window on screen is left as it is.
     func openApp(_ name: String) async throws
     /// Opens a URL in its app without taking the user's keyboard focus.
     func openURL(_ url: URL) async throws
@@ -79,19 +80,17 @@ public protocol Desktop: Sendable {
     func focusedValue(of pid: Int32) async -> String?
     /// Types `text` into `pid`'s focused field alone, the user's keyboard focus untouched. False: this desktop can't.
     func backgroundType(_ text: String, to pid: Int32) async throws -> Bool
+    /// The same into `window`'s app, and says whether that window changed on screen within `probe` of the last character.
+    /// `.skipped`: nothing was typed, for want of a change signal.
+    func backgroundType(_ text: String, in window: TargetWindow, probe: Duration) async throws -> BackgroundOutcome
     /// Posts `combo` to `pid` alone, the user's keyboard focus untouched. False: this desktop can't.
     func backgroundKey(_ combo: KeyCombo, to pid: Int32) async throws -> Bool
     /// Presses `pid`'s enabled menu item whose shortcut is `combo`, through Accessibility. False when none has it.
     func pressMenuShortcut(_ combo: KeyCombo, in pid: Int32) async -> Bool
-    /// Lends `pid` keyboard focus (in `window`, when given) for `input`, then gives it back: to the app the user was in, and to
-    /// the user's own window when the user was in another window of the same app.
-    func lendFocus(to pid: Int32, window: UInt32?, for input: LentInput) async throws
-}
-
-/// What a focus loan does while the target window has keyboard focus.
-public enum LentInput: Sendable, Equatable {
-    case type(String)
-    case key(KeyCombo)
+    /// Lends `pid` keyboard focus (in `window`, when given) while `body` runs, then gives it back, however `body` ends: to
+    /// the app the user was in, and to the user's own window when the user was in another window of the same app. When `body` throws
+    /// `FocusLoan.Lost` the user has already moved on, and focus stays where the user put it.
+    func lendFocus(to pid: Int32, window: UInt32?, _ body: @Sendable () async throws -> Void) async throws
 }
 
 /// Desktops without quiet routes (fixtures) always borrow the pointer.
@@ -112,14 +111,10 @@ extension Desktop {
     public func focusedWindow(of pid: Int32) async -> UInt32? { nil }
     public func focusedValue(of pid: Int32) async -> String? { nil }
     public func backgroundType(_ text: String, to pid: Int32) async throws -> Bool { false }
+    public func backgroundType(_ text: String, in window: TargetWindow, probe: Duration) async throws -> BackgroundOutcome { .skipped }
     public func backgroundKey(_ combo: KeyCombo, to pid: Int32) async throws -> Bool { false }
     public func pressMenuShortcut(_ combo: KeyCombo, in pid: Int32) async -> Bool { false }
-    public func lendFocus(to pid: Int32, window: UInt32?, for input: LentInput) async throws {
-        switch input {
-        case .type(let text): try await type(text)
-        case .key(let combo): try await key(combo)
-        }
-    }
+    public func lendFocus(to pid: Int32, window: UInt32?, _ body: @Sendable () async throws -> Void) async throws { try await body() }
 }
 
 /// The app owning the window under a point, and that window (global top-left points).
@@ -135,6 +130,48 @@ public struct TargetApp: Sendable, Equatable {
 
     /// The same app across its windows; a process without a bundle id by pid.
     public var key: String { bundleID ?? "pid \(pid)" }
+
+    /// Firefox and its forks: an inactive window drops posted clicks and swallows a real one.
+    public var isGecko: Bool { hasID(in: ["app.zen-browser.", "org.mozilla."]) }
+
+    public var isBrowser: Bool {
+        isGecko || hasID(in: ["com.apple.Safari", "com.google.Chrome", "org.chromium.", "company.thebrowser.", "com.brave.",
+                              "com.microsoft.edgemac", "com.vivaldi.", "com.operasoftware.", "com.kagi.", "ai.perplexity.comet"])
+    }
+
+    private func hasID(in prefixes: [String]) -> Bool {
+        bundleID.map { id in prefixes.contains { id.hasPrefix($0) } } ?? false
+    }
+}
+
+/// An on-screen window as the window list reports it, front to back.
+public struct ListedWindow: Sendable, Equatable {
+    public let pid: Int32
+    public let number: UInt32
+    public let layer: Int
+    public let alpha: Double
+    public let bounds: CGRect
+
+    public init(pid: Int32, number: UInt32 = 0, layer: Int, alpha: Double = 1, bounds: CGRect) {
+        (self.pid, self.number, self.layer, self.alpha, self.bounds) = (pid, number, layer, alpha, bounds)
+    }
+
+    /// The normal (layer 0) window that input at `point` belongs to, in `windows` front to back; nil when a menu or pop-up
+    /// is on top there. Stardive's own windows and see-through ones don't count. Nor do windows between those layers,
+    /// since a window manager may keep an invisible one over the whole display (Magnet does, at layer 25), unless
+    /// `hit`, the app Accessibility finds at the point, owns one: that is the Dock or a floating panel, and only the
+    /// real pointer reaches it.
+    public static func target(at point: CGPoint, in windows: [ListedWindow], stardive: Set<Int32>, hit: () -> Int32?) -> ListedWindow? {
+        var overlays: Set<Int32> = []
+        for window in windows where window.bounds.contains(point) && window.alpha > 0.01 && !stardive.contains(window.pid) {
+            if window.layer >= FocusLoan.menuLayer { return nil }
+            if window.layer > 0 { overlays.insert(window.pid) }
+            guard window.layer == 0 else { continue }
+            if !overlays.isEmpty, let owner = hit(), overlays.contains(owner) { return nil }
+            return window
+        }
+        return nil
+    }
 }
 
 /// The window Claude works in: where its keys go, which display it looks at by default, and the only part of that
@@ -187,6 +224,8 @@ public enum PointerLoan {
 
     /// Returns once the user has been idle `recent` seconds (`idle` says for how long the user has), true; false when the user never paused
     /// within `wait` and the loan goes ahead regardless.
+    ///
+    /// `idle` must leave out Stardive's own input: see `idle(last:own:)`.
     @discardableResult
     public static func awaitPause(within wait: Duration = Self.pauseWait, poll: Duration = Self.poll,
                                   idle: () -> TimeInterval) async throws -> Bool {
@@ -197,6 +236,16 @@ public enum PointerLoan {
         }
         return true
     }
+
+    /// How long the user has been idle, given the seconds since the last event of a kind and since Stardive last posted one: the
+    /// system counts both alike, so a last event that is Stardive's own says nothing about the user.
+    public static func idle(last: TimeInterval, own: TimeInterval?) -> TimeInterval {
+        guard let own, abs(last - own) <= ownTolerance else { return last }
+        return .infinity
+    }
+
+    /// How far apart posting an event and the system noting it can be.
+    static let ownTolerance: TimeInterval = 0.03
 
     /// Returns once no button is held; throws if one still is after `wait`.
     public static func awaitRelease(within wait: Duration = Self.wait, poll: Duration = Self.poll,
@@ -216,22 +265,43 @@ public enum FocusLoan {
     /// How long a reactivation gets to take before Accessibility forces it.
     public static let confirmWait: Duration = .milliseconds(250)
 
+    /// Thrown by a loan's body when the user took focus back before it was done, with `done` chunks typed.
+    public struct Lost: Error, Equatable {
+        public let done: Int
+        public init(done: Int) { self.done = done }
+    }
+
     /// Whether to reactivate `saved`, the app the user was in before the loan: it lost focus, still runs, and isn't Stardive.
+    /// Stardive's own panel taking focus meanwhile is catching the user's words, so it keeps it.
     public static func shouldRestore(saved: Int32?, front: Int32?, stardive: Set<Int32>, running: Bool) -> Bool {
-        guard let saved, running, !stardive.contains(saved) else { return false }
+        guard let saved, running, !stardive.contains(saved), front.map(stardive.contains) != true else { return false }
         return saved != front
     }
 
-    /// An on-screen window as the window list reports it, for telling whether a click left a menu open.
-    public struct ListedWindow: Sendable, Equatable {
-        public let pid: Int32
-        public let layer: Int
-        public let alpha: Double
-        public let bounds: CGRect
+    public enum Taken: Sendable, Equatable {
+        case focused
+        /// The app never took focus.
+        case refused
+        /// The app has focus, but in another window that `window` couldn't replace.
+        case otherWindow
+    }
 
-        public init(pid: Int32, layer: Int, alpha: Double = 1, bounds: CGRect) {
-            (self.pid, self.layer, self.alpha, self.bounds) = (pid, layer, alpha, bounds)
+    /// How long an app or window gets to take focus (an activation takes 6–40 ms), once asked and once more when forced.
+    public static let takeWait: Duration = .milliseconds(150)
+
+    /// Gives `pid` focus, and its `window` when another of its windows has it, returning only once it has taken: input
+    /// posted sooner still goes to an inactive window. Does nothing when it already has focus.
+    public static func take(_ pid: Int32, window: UInt32?, within wait: Duration = Self.takeWait, poll: Duration = .milliseconds(5),
+                            _ system: some FocusSystem) async -> Taken {
+        if !system.hasFocus(pid) {
+            system.activate(pid)
+            guard await confirm(pid, within: wait, poll: poll, focused: { system.hasFocus(pid) ? pid : nil },
+                                force: { system.forceFrontmost(pid) })
+            else { return .refused }
         }
+        guard let window, system.keyWindow(of: pid) != window else { return .focused }
+        guard system.raise(window, of: pid) else { return .otherWindow }
+        return await holds(within: wait, poll: poll) { system.keyWindow(of: pid) == window } ? .focused : .otherWindow
     }
 
     /// Whether `pid` shows a menu or pop-up list: a visible window of its own at menu level or above. A click that
@@ -242,20 +312,57 @@ public enum FocusLoan {
     }
 
     /// After asking `saved` to activate: waits up to `wait` for it to hold focus, and if macOS refused the request (an
-    /// inactive process can't always activate another app) forces it through `force`. True once it holds focus.
+    /// inactive process can't always activate another app) forces it through `force` and waits as long again. True once
+    /// it holds focus.
     @discardableResult
     public static func confirm(_ saved: Int32, within wait: Duration = Self.confirmWait, poll: Duration = .milliseconds(25),
                                focused: () -> Int32?, force: () -> Void) async -> Bool {
-        let deadline = ContinuousClock.now + wait
-        while focused() != saved {
-            guard ContinuousClock.now < deadline, !Task.isCancelled else {
-                force()
-                return focused() == saved
+        if await holds(within: wait, poll: poll, { focused() == saved }) { return true }
+        force()
+        return await holds(within: wait, poll: poll) { focused() == saved }
+    }
+
+    /// Watches an app `open -g` was just asked for until `done` (given the time so far): it may come forward by itself, and
+    /// then `giveBack` returns focus to `saved`, the app the user was in. Once only, since a second time would be the user; and only
+    /// from the app opened, so any other app the user switches to meanwhile keeps focus.
+    public static func watchOpening(from saved: Int32?, poll: Duration = .milliseconds(40), focused: () -> Int32?,
+                                    isOpened: (Int32) -> Bool, giveBack: () async -> Void,
+                                    done: (Duration) async -> Bool) async throws {
+        let start = ContinuousClock.now
+        var gaveBack = false
+        while true {
+            if !gaveBack, let front = focused(), front != saved, isOpened(front) {
+                await giveBack()
+                gaveBack = true
             }
+            if await done(ContinuousClock.now - start) { return }
+            try await Task.sleep(for: poll)
+        }
+    }
+
+    /// Polls `done` until it is true, at most `wait`; a cancelled task gets one look.
+    public static func holds(within wait: Duration, poll: Duration, _ done: () -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now + wait
+        while !done() {
+            guard ContinuousClock.now < deadline, !Task.isCancelled else { return false }
             try? await Task.sleep(for: poll)
         }
         return true
     }
+}
+
+/// The system calls that move keyboard focus.
+public protocol FocusSystem {
+    /// Whether the system gives `pid` keyboard focus and the app itself knows it: it can hear up to 30 ms later, and until
+    /// then still takes a click as one that activates it.
+    func hasFocus(_ pid: Int32) -> Bool
+    func keyWindow(of pid: Int32) -> UInt32?
+    /// Asks `pid`'s app to come forward; macOS may ignore it.
+    func activate(_ pid: Int32)
+    /// Brings it forward through Accessibility.
+    func forceFrontmost(_ pid: Int32)
+    /// Makes `window` its app's key window. False when it can't be found.
+    func raise(_ window: UInt32, of pid: Int32) -> Bool
 }
 
 /// Which mouse buttons to let go of after Stardive stops: always left unless the user is physically holding it (a crash mid-drag

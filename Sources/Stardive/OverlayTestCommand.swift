@@ -40,7 +40,6 @@ enum OverlayTestCommand {
         writePanels(to: out)
         writeSettings(to: out)
         writeRequests(to: out)
-        writeCursor(to: out)
         writeThemes(to: out)
         let calls: [(String, CallStatus)] = [
             ("call-on", .listening(partial: "")), ("call-partial", .listening(partial: "move spotify to the other monitor and make it")),
@@ -250,22 +249,6 @@ enum OverlayTestCommand {
             host.cacheDisplay(in: host.bounds, to: rep)
             guard let image = rep.cgImage, let png = try? OverlayRenderer.png(image) else { continue }
             try? png.write(to: out.appending(path: "\(name).png"))
-        }
-    }
-
-    /// Claude's pointer, resting and mid-ripple, over a light and a dark backdrop as DIR/cursor-*.png.
-    private static func writeCursor(to out: URL) {
-        for (name, gray, rippling) in [("light", 0.95, false), ("dark", 0.12, true)] {
-            let view = AgentCursorView(frame: NSRect(origin: .zero, size: AgentCursorView.size))
-            if rippling { (view.ripple, view.now) = (0, AgentCursorView.rippleDuration * 0.4) }
-            let backdrop = NSView(frame: view.frame)
-            backdrop.wantsLayer = true
-            backdrop.layer?.backgroundColor = CGColor(gray: gray, alpha: 1)
-            backdrop.addSubview(view)
-            guard let rep = backdrop.bitmapImageRepForCachingDisplay(in: backdrop.bounds) else { continue }
-            backdrop.cacheDisplay(in: backdrop.bounds, to: rep)
-            guard let image = rep.cgImage, let png = try? OverlayRenderer.png(image) else { continue }
-            try? png.write(to: out.appending(path: "cursor-\(name).png"))
         }
     }
 

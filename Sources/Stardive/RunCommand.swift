@@ -139,6 +139,8 @@ enum RunCommand {
             "session \(id)"
         case .started(let model, let tools, let servers):
             "started model=\(model) tools=\(tools) mcp=\(servers)"
+        case .retrying(let attempt, let status):
+            "retrying attempt=\(attempt) status=\(status.map(String.init) ?? "none")"
         case .text(let text):
             "say: \(text)"
         case .toolCall(_, let name, let input):
