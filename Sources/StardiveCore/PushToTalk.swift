@@ -68,6 +68,9 @@ public final class PushToTalk {
         /// The most a hold waits for Apple's transcript after key-up, whatever the recognizer does.
         public var finishCeiling: Duration = .seconds(3)
         public var poll: Duration = .milliseconds(50)
+        /// A hold let go sooner is a stray tap: no words, no 3 s wait for them. The shortest of 148 holds that had words
+        /// lasted 0.68 s; 11 of the 23 that had none lasted at most 0.33 s.
+        public var tap: Duration = .milliseconds(350)
 
         public init() {}
     }
@@ -161,6 +164,11 @@ public final class PushToTalk {
     /// can't act before then.
     public var gatesInput: Bool { holdsFocus || listener != nil || endings > 0 }
     private var front: Int32?
+    /// When the hold whose key is down began listening.
+    private var began = ContinuousClock.now
+    /// That hold's Wispr was already listening for an earlier one and still holds its words: however short the hold, its
+    /// stop must go into the panel.
+    private var continuesWispr = false
     private var appleRunning = false
     private var release: Task<Void, Never>?
 
@@ -190,9 +198,11 @@ public final class PushToTalk {
         starting?.cancel()
         starting = nil
         if chosen == .apple, holdsFocus { giveBackFocus() }
+        continuesWispr = false
 
         switch chosen {
         case .wispr:
+            continuesWispr = wisprLive && (wisprStranded || wisprHold == superseded)
             if wisprLive, wisprStranded {
                 log("Wispr is still listening for a hold whose panel never took focus; this hold continues it")
             } else if wisprLive, wisprHold != superseded {
@@ -230,6 +240,7 @@ public final class PushToTalk {
             }
         }
         listener = chosen
+        began = .now
         return chosen
     }
 
@@ -239,6 +250,11 @@ public final class PushToTalk {
     @discardableResult
     public func keyUp() -> Task<Outcome, Never>? {
         guard let current = listener else { return nil }
+        if ContinuousClock.now - began < timing.tap, !continuesWispr {
+            log("let go at once: a tap, not a hold")
+            abandon()
+            return Task { .dropped }
+        }
         let token = hold
         listener = nil
         panel.conceal()  // Let go means off: the pill goes now, not after Wispr's paste.
@@ -398,9 +414,14 @@ public final class PushToTalk {
             }
         }
         if holdsFocus { panel.conceal() } else { panel.hide() }
-        let delivery = finishCarried(hold)
+        let token = hold
+        let delivery = finishCarried(token)
         for handoff in handoffs.values {
-            Task { handoff.resolve(await delivery.value) }
+            Task {
+                let outcome = await delivery.value
+                // Dropped because a newer hold took over: that one now owes these words, and answers for them.
+                if outcome != .dropped || token == hold { handoff.resolve(outcome) }
+            }
         }
     }
 

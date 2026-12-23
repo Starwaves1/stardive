@@ -40,7 +40,7 @@ struct ActTests {
         #expect(settings["sandbox"]?["network"]?["allowUnixSockets"] == .array(["/tmp/stardive-test.sock"]))
         #expect(settings["sandbox"]?["network"]?["allowedDomains"] == .array([]))
         let prompt = ClaudeCommand.arguments(mcpExecutable: "/x", mcpArguments: []).joined()
-        #expect(prompt.contains("Use a script for repetitive or timing-sensitive UI work"))
+        #expect(prompt.contains("Scripts can't see the screen, click or type"))
     }
 
     @Test func theScriptKitIsInstalledAndPointsAtTheBinary() throws {

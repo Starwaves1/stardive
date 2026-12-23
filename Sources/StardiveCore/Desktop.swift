@@ -34,6 +34,8 @@ public protocol Desktop: Sendable {
     func geometry(display: UInt32) async throws -> ScreenGeometry
     func screenshot(display: UInt32) async throws -> Screenshot
     func windows(app: String?) async throws -> [WindowInfo]
+    /// Called just before an input on `display`, so its settle can tell what the input changed from what moves by itself.
+    func actionWillStart(display: UInt32) async
     /// Waits for the display to stop changing after an action.
     func settle(display: UInt32) async -> Settler.Outcome
     /// The same, counting only changes inside `focus` (global points; nil: the frontmost window), so the user's own work on
@@ -46,7 +48,7 @@ public protocol Desktop: Sendable {
     func click(at point: CGPoint, button: MouseButton, count: Int) async throws
     func type(_ text: String) async throws
     func key(_ combo: KeyCombo) async throws
-    /// Borrows the user's pointer for the scroll and puts it back.
+    /// Borrows the user's pointer for the scroll, `dx` and `dy` in points, and puts it back.
     func scroll(at point: CGPoint, dx: Int, dy: Int) async throws
     /// Borrows the user's pointer for the drag and puts it back, activating the window it starts in first, as `click` does.
     func drag(from start: CGPoint, to end: CGPoint) async throws
@@ -55,10 +57,13 @@ public protocol Desktop: Sendable {
     func press(at point: CGPoint) async -> Bool
     /// The app whose window is topmost at `point`; nil when Stardive's own windows aside it isn't a normal app window.
     func app(at point: CGPoint) async -> TargetApp?
-    /// Posts a left click (`count` 2 for a double-click) to `app`'s window alone, frontmost or not (pointer and focus
+    /// Makes `window` act as its active app's key window while the user's keyboard stays in the app the user is in, so it takes posted
+    /// clicks and keys as if it were in front. True once it does (or it really is in front); false when it can't be.
+    func wake(_ window: TargetApp) async -> Bool
+    /// Posts a click (`count` 2 for a double-click) to `app`'s window alone, frontmost or not (pointer and focus
     /// untouched), and says whether `display` changed near it within `probe`.
-    func backgroundClick(at point: CGPoint, count: Int, in app: TargetApp, display: UInt32, probe: Duration) async throws -> BackgroundOutcome
-    /// Posts a scroll to `app` alone (pointer untouched) and says whether `display` changed within `probe`.
+    func backgroundClick(at point: CGPoint, button: MouseButton, count: Int, in app: TargetApp, display: UInt32, probe: Duration) async throws -> BackgroundOutcome
+    /// Posts a scroll of `dx` and `dy` points to `app` alone (pointer untouched) and says whether `display` changed within `probe`.
     func backgroundScroll(at point: CGPoint, dx: Int, dy: Int, in app: TargetApp, display: UInt32, probe: Duration) async throws -> BackgroundOutcome
     /// Opens (launches or reopens) an app without taking the user's keyboard focus. One with a window on screen is left as it is.
     func openApp(_ name: String) async throws
@@ -95,10 +100,12 @@ public protocol Desktop: Sendable {
 
 /// Desktops without quiet routes (fixtures) always borrow the pointer.
 extension Desktop {
+    public func actionWillStart(display: UInt32) async {}
     public func settle(display: UInt32, focus: CGRect?) async -> Settler.Outcome { await settle(display: display) }
     public func press(at point: CGPoint) async -> Bool { false }
     public func app(at point: CGPoint) async -> TargetApp? { nil }
-    public func backgroundClick(at point: CGPoint, count: Int, in app: TargetApp, display: UInt32, probe: Duration) async throws -> BackgroundOutcome {
+    public func wake(_ window: TargetApp) async -> Bool { false }
+    public func backgroundClick(at point: CGPoint, button: MouseButton, count: Int, in app: TargetApp, display: UInt32, probe: Duration) async throws -> BackgroundOutcome {
         .skipped
     }
     public func backgroundScroll(at point: CGPoint, dx: Int, dy: Int, in app: TargetApp, display: UInt32, probe: Duration) async throws -> BackgroundOutcome {
@@ -133,6 +140,9 @@ public struct TargetApp: Sendable, Equatable {
 
     /// Firefox and its forks: an inactive window drops posted clicks and swallows a real one.
     public var isGecko: Bool { hasID(in: ["app.zen-browser.", "org.mozilla."]) }
+
+    /// iPhone Mirroring: posted scrolls never reach the phone, only the real pointer's do.
+    public var isPhoneMirror: Bool { bundleID == "com.apple.ScreenContinuity" }
 
     public var isBrowser: Bool {
         isGecko || hasID(in: ["com.apple.Safari", "com.google.Chrome", "org.chromium.", "company.thebrowser.", "com.brave.",
@@ -223,29 +233,28 @@ public struct DesktopError: Error, CustomStringConvertible {
 }
 
 /// Borrowing the user's pointer or keyboard focus waits while the user physically holds a mouse button, so the user's own drag or selection
-/// is never cut, then for a gap in the user's typing and clicking, so the loan falls between the user's bursts.
+/// is never cut, then for a gap in the user's typing and mouse use, so the loan falls between the user's bursts.
 public enum PointerLoan {
     public static let wait: Duration = .milliseconds(1500)
     public static let poll: Duration = .milliseconds(25)
     public static let held = "the user is holding a mouse button; try again in a moment."
-    /// The user typed or clicked this recently: the user is mid-burst.
+    /// The user typed, clicked, scrolled or moved the mouse this recently: the user is mid-burst.
     public static let recent: TimeInterval = 0.35
-    /// The longest a loan waits for a gap before going ahead anyway.
-    public static let pauseWait: Duration = .milliseconds(1200)
+    /// The longest a loan waits for a gap, as long as input waits while the user talks.
+    public static let pauseWait: Duration = .seconds(10)
+    public static let busy = "the user is using the user's mouse or keyboard, so nothing was sent; try again in a moment."
 
-    /// Returns once the user has been idle `recent` seconds (`idle` says for how long the user has), true; false when the user never paused
-    /// within `wait` and the loan goes ahead regardless.
+    /// Returns once the user has been idle `recent` seconds (`idle` says for how long the user has); throws when the user never paused within
+    /// `wait`, since a loan then would put the user's keystrokes in Claude's window.
     ///
     /// `idle` must leave out Stardive's own input: see `idle(last:own:)`.
-    @discardableResult
     public static func awaitPause(within wait: Duration = Self.pauseWait, poll: Duration = Self.poll,
-                                  idle: () -> TimeInterval) async throws -> Bool {
+                                  idle: () -> TimeInterval) async throws {
         let deadline = ContinuousClock.now + wait
         while idle() < recent {
-            guard ContinuousClock.now < deadline else { return false }
+            guard ContinuousClock.now < deadline else { throw DesktopError(busy) }
             try await Task.sleep(for: poll)
         }
-        return true
     }
 
     /// How long the user has been idle, given the seconds since the last event of a kind and since Stardive last posted one: the

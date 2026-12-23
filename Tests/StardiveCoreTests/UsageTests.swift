@@ -119,6 +119,10 @@ struct UsageTests {
         var heavy = first
         heavy.tokens.cacheWrite1h = 193_557
         #expect(UsageGuard.heavyStart(heavy) == "heavy session start: 193.6k tokens cached")
+        // The user's heaviest real first turn: 24 steps of screenshots, nothing extra loaded.
+        var long = first
+        (long.tokens.cacheWrite1h, long.steps) = (85_956, 24)
+        #expect(UsageGuard.heavyStart(long) == nil)
         _ = meter.record(lines[1], steps: 0, at: Date())
         #expect(meter.recorded == 2)
     }

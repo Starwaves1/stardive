@@ -43,7 +43,9 @@ final class Controller: ObservableObject {
     /// Changes apply at once where they can; model, scripts, memory and call silence on the next task or call.
     @Published var settings: StardiveSettings {
         didSet {
-            settings = settings.normalized()
+            // Assigning a @Published property here runs didSet again, so only assign when it changes something.
+            let normalized = settings.normalized()
+            guard settings == normalized else { return settings = normalized }
             guard settings != oldValue else { return }
             live.value = settings
             apply(settings)
@@ -242,7 +244,9 @@ final class Controller: ObservableObject {
 
     func refreshConnectors() {
         Task {
-            let fresh = await Task.detached { ConnectorDiscovery.load { try ConnectorDiscovery.claudeList() } }.value
+            let fresh = await Task.detached { [resolver] in
+                resolver.addingLocalServers(to: ConnectorDiscovery.load { try ConnectorDiscovery.claudeList() })
+            }.value
             connectorRetry?.cancel()
             connectorRetry = nil
             if !fresh.failed || connectors.isEmpty { found = fresh }
@@ -348,6 +352,7 @@ final class Controller: ObservableObject {
         warnedFastFallback = false
         drawings.hideCursor()
         InputReset.releaseHeld()
+        InputReset.endWakes()
     }
 
     /// Opus Fast runs at standard speed when claude turns fast mode off (most often: Extra Usage is off in the user's account).
@@ -890,7 +895,7 @@ final class Controller: ObservableObject {
             pinMCPServer()
             seenTools = Array(Set(seenTools + tools.filter { $0.hasPrefix("mcp__") && !$0.hasPrefix("mcp__stardive__") }))
             conductor.activity(at: Date())
-            if tools.isEmpty { notify("Stardive's tools didn't load.") }
+            if !tools.contains(where: { $0.hasPrefix("mcp__stardive__") }) { notify("Stardive's tools didn't load.") }
         case .usage(let result):
             warnIfFastFellBack(result)
             guard let record = meter.record(result, steps: stepsThisTurn, at: Date()) else { break }

@@ -7,7 +7,7 @@ actor RecordingDesktop: Desktop {
     enum Action: Equatable {
         case click(CGPoint, MouseButton, Int), type(String), key(KeyCombo), scroll(CGPoint, Int, Int)
         case drag(CGPoint, CGPoint), openApp(String), openURL(URL)
-        case press(CGPoint), backgroundClick(CGPoint, String, count: Int = 1), backgroundScroll(CGPoint, Int, Int, String)
+        case press(CGPoint), backgroundClick(CGPoint, String, MouseButton = .left, count: Int = 1), backgroundScroll(CGPoint, Int, Int, String)
         case backgroundType(String, pid: Int32), backgroundKey(KeyCombo, pid: Int32)
         case menuShortcut(KeyCombo, pid: Int32), lendFocus(KeyCombo, pid: Int32, window: UInt32? = nil)
         case lendType(String, pid: Int32, window: UInt32? = nil)
@@ -34,6 +34,14 @@ actor RecordingDesktop: Desktop {
     func windows(app: String?) -> [WindowInfo] { windowList.filter { app == nil || $0.app == app } }
     var settling: Settler.Outcome = .settled(after: 0.12, ignored: 0)
     func settles(_ outcome: Settler.Outcome) { settling = outcome }
+    /// How many actions had run when each input was announced.
+    var announced: [Int] = []
+    var whileStarting: (@Sendable () async -> Void)?
+    func onStart(_ hook: @escaping @Sendable () async -> Void) { whileStarting = hook }
+    func actionWillStart(display: UInt32) async {
+        announced.append(actions.count)
+        await whileStarting?()
+    }
     var settleCount = 0
     func settle(display: UInt32) -> Settler.Outcome {
         settleCount += 1
@@ -122,8 +130,16 @@ actor RecordingDesktop: Desktop {
         return pressesAX
     }
     func app(at point: CGPoint) -> TargetApp? { appUnder }
-    func backgroundClick(at point: CGPoint, count: Int, in app: TargetApp, display: UInt32, probe: Duration) -> BackgroundOutcome {
-        actions.append(.backgroundClick(point, app.key, count: count))
+    /// Apps whose windows act as active once asked, by pid.
+    var wakes: Set<Int32> = []
+    func set(wakes pid: Int32) { wakes.insert(pid) }
+    func wake(_ window: TargetApp) -> Bool {
+        guard wakes.contains(window.pid) else { return false }
+        keyWindows[window.pid] = window.window
+        return true
+    }
+    func backgroundClick(at point: CGPoint, button: MouseButton, count: Int, in app: TargetApp, display: UInt32, probe: Duration) -> BackgroundOutcome {
+        actions.append(.backgroundClick(point, app.key, button, count: count))
         return background
     }
     func backgroundScroll(at point: CGPoint, dx: Int, dy: Int, in app: TargetApp, display: UInt32, probe: Duration) -> BackgroundOutcome {
@@ -236,7 +252,7 @@ struct StardiveToolsTests {
         #expect(out.content.contains { $0["type"] == "image" && $0["mimeType"] == "image/jpeg" })
     }
 
-    @Test(arguments: ["click", "type", "key"]) func inputToolsOfferForeground(_ name: String) {
+    @Test(arguments: ["click", "type", "key", "scroll"]) func inputToolsOfferForeground(_ name: String) {
         let tool = StardiveTools.definitions.first { $0["name"]?.string == name }
         let schema = tool?["inputSchema"]
         #expect(schema?["properties"]?["foreground"]?["type"] == "boolean")
@@ -266,10 +282,10 @@ struct StardiveToolsTests {
     }
 
     @Test func scrollAndDragMapCoordinates() async {
-        _ = await tools.call("scroll", ["x": 640, "y": 400, "direction": "down", "amount": 3])
+        _ = await tools.call("scroll", ["x": 640, "y": 400, "direction": "down", "pixels": 320])
         _ = await tools.call("drag", ["from_x": 0, "from_y": 0, "to_x": 128, "to_y": 80])
         #expect(await desktop.actions == [
-            .scroll(CGPoint(x: 720, y: 450), 0, -3),
+            .scroll(CGPoint(x: 720, y: 450), 0, -360),
             .drag(.zero, CGPoint(x: 144, y: 90)),
         ])
     }
@@ -346,4 +362,40 @@ struct FakeDesktopTests {
 
 extension SeenFrames {
     static var testing: SeenFrames { SeenFrames(url: FileManager.default.temporaryDirectory.appending(path: "stardive-seen-\(UUID().uuidString).json")) }
+}
+
+struct ToolLogTests {
+    @Test func anInputIsAnnouncedBeforeItRunsAndALookIsNot() async {
+        let desktop = RecordingDesktop()
+        let tools = StardiveTools(desktop: desktop, overlay: RecordingOverlay(), settle: .zero, seen: .testing, log: { _ in })
+        _ = await tools.call("screenshot", [:])
+        _ = await tools.call("click", ["x": 10, "y": 10])
+        _ = await tools.call("wait", ["ms": 100])
+        #expect(await desktop.announced == [0])
+        #expect(await desktop.actions.count == 1)
+    }
+
+    @Test func anEntryIsOneLineWhateverItSays() throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "stardive-log-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let log = StardiveLog(url: url)
+        log.write("mcp", "one\ntwo")
+        log.write("mcp", "three")
+        let lines = try String(contentsOf: url, encoding: .utf8).split(separator: "\n")
+        #expect(lines.count == 2)
+        #expect(lines[0].hasSuffix("] one | two"))
+    }
+
+    /// Titles hold mail addresses, chat names and page titles; Claude gets them, the log doesn't.
+    @Test func windowTitlesStayOutOfTheLog() async {
+        let desktop = RecordingDesktop()
+        let lines = LogSink()
+        await desktop.set(windows: [WindowInfo(app: "Mail", pid: 9, title: "Inbox - 3 unread",
+                                               bounds: CGRect(x: 0, y: 0, width: 400, height: 300), display: 1, fullscreen: false)])
+        let tools = StardiveTools(desktop: desktop, overlay: RecordingOverlay(), settle: .zero, seen: .testing, log: lines.write)
+        let out = await tools.call("windows", [:])
+        _ = await tools.call("set_fullscreen", ["app": "Mail", "on": .bool(true)])
+        #expect(out.content.first?["text"]?.string?.contains("3 unread") == true)
+        #expect(lines.lines == ["listed windows", "changed full screen"])
+    }
 }

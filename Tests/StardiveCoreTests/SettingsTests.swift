@@ -77,7 +77,7 @@ struct SettingsTests {
         let options = s.sessionOptions(SessionOptions())
         let args = ClaudeCommand.arguments(mcpExecutable: "/x", mcpArguments: [], model: options.model, scripts: options.scripts)
         #expect(args[args.firstIndex(of: "--model")! + 1] == "haiku")
-        #expect(args[args.firstIndex(of: "--tools")! + 1] == "")
+        #expect(args[args.firstIndex(of: "--tools")! + 1] == "WebSearch")
         #expect(options.memory == nil)
         #expect(StardiveSettings().sessionOptions(SessionOptions()).memory != nil)
     }

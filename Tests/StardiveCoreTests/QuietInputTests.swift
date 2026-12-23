@@ -21,7 +21,7 @@ struct QuietInputTests {
     func clickedPoint() async -> CGPoint? {
         for action in await desktop.actions {
             switch action {
-            case .press(let p), .backgroundClick(let p, _, _), .click(let p, _, _): return p
+            case .press(let p), .backgroundClick(let p, _, _, _), .click(let p, _, _): return p
             default: continue
             }
         }
@@ -46,19 +46,23 @@ struct QuietInputTests {
     }
 
     /// No visible change may still be a click that landed (a slow action, a copy, a toggle): it is never sent twice.
-    /// Claude is told to check, and that app's next click borrows the pointer straight away.
-    @Test func anUnansweredBackgroundClickIsNeverRepeatedAndTheAppIsRemembered() async {
+    /// Claude is told to check, and only its own `foreground` retry borrows the user's pointer: one click that showed nothing
+    /// (2026-12-23, in Chrome) used to make the next 97 take the user's focus.
+    @Test func anUnansweredBackgroundClickIsNeverRepeatedAndTheAppStaysQuiet() async {
         await desktop.quiet(app: safari, background: .unchanged)
         let first = await tools.call("click", ["x": 100, "y": 100])
         #expect(!first.isError)
-        #expect(text(first).contains("(bg, unverified — no visible change; check the screenshot and click again if needed)"))
+        #expect(text(first).contains("(bg, unverified — no visible change; check the screenshot and click again with foreground: true if nothing happened)"))
         let p = await clickedPoint()!
         #expect(await desktop.actions == [.backgroundClick(p, "com.apple.Safari")])
         #expect(sink.lines.contains { $0.hasPrefix("com.apple.Safari showed no change after a background click") })
 
-        let second = await tools.call("click", ["x": 100, "y": 100])
-        #expect(text(second).contains("(restore)"))
-        #expect(await desktop.actions == [.backgroundClick(p, "com.apple.Safari"), .click(p, .left, 1)])
+        await desktop.quiet(app: safari, background: .changed)
+        #expect(text(await tools.call("click", ["x": 100, "y": 100])).contains("(bg)"))
+        #expect(text(await tools.call("click", ["x": 100, "y": 100, "foreground": .bool(true)])).contains("(restore)"))
+        #expect(text(await tools.call("click", ["x": 100, "y": 100])).contains("(bg)"))
+        let quietClick = RecordingDesktop.Action.backgroundClick(p, "com.apple.Safari")
+        #expect(await desktop.actions == [quietClick, quietClick, .click(p, .left, 1), quietClick])
     }
 
     @Test func anotherAppStillGetsTheQuietRoute() async {
@@ -77,6 +81,45 @@ struct QuietInputTests {
         for _ in 1...2 { #expect(text(await tools.call("click", ["x": 100, "y": 100])).contains("(restore)")) }
         let p = await clickedPoint()!
         #expect(await desktop.actions == [.click(p, .left, 1), .click(p, .left, 1)])
+    }
+
+    /// Everything Claude does in a window that wakes, the user never notices: no pointer, no focus.
+    @Test(arguments: ["app.zen-browser.zen", "com.google.Chrome", "com.apple.Safari", "com.apple.TextEdit"])
+    func anAwakeWindowNeverTakesOver(_ id: String) async throws {
+        let app = TargetApp(pid: 60, bundleID: id, window: 31, bounds: CGRect(x: 0, y: 0, width: 1440, height: 900))
+        await desktop.quiet(app: app, background: .changed)
+        await desktop.set(wakes: 60)
+        await desktop.set(keyWindow: 99, of: 60)
+        for button in ["left", "right", "middle"] {
+            #expect(text(await tools.call("click", ["x": 100, "y": 100, "button": .string(button)])).contains("(bg)"))
+        }
+        for combo in ["cmd+l", "cmd+t", "cmd+a", "return"] {
+            #expect(text(await tools.call("key", ["combo": .string(combo)])).contains("(bg)"))
+            #expect(text(await tools.call("type", ["text": "example.com\n"])).contains("(bg)"))
+        }
+        #expect(text(await tools.call("scroll", ["x": 100, "y": 100, "direction": "down"])).contains("(bg)"))
+        #expect(await desktop.loans.isEmpty)
+        let tookOver = await desktop.actions.contains { if case .click = $0 { true } else if case .scroll = $0 { true } else { false } }
+        #expect(!tookOver)
+        #expect(await desktop.front == 99)
+    }
+
+    /// A new window can bring its app forward for a moment; only the key route waits for a gap in the user's typing.
+    @Test func anAwakeAppsNewWindowComesFromAKeyNotItsMenu() async throws {
+        await desktop.quiet(app: notes, background: .changed)
+        await desktop.set(wakes: 42)
+        await desktop.set(menu: [try KeyCombo.parse("cmd+n"), try KeyCombo.parse("cmd+a")])
+        _ = await tools.call("click", ["x": 100, "y": 100])
+        #expect(text(await tools.call("key", ["combo": "cmd+n"])).contains("(bg)"))
+        #expect(text(await tools.call("key", ["combo": "cmd+a"])).contains("(ax-menu)"))
+    }
+
+    @Test func foregroundStillLendsFocusToAnAwakeWindow() async {
+        await desktop.quiet(app: zen, background: .changed)
+        await desktop.set(wakes: 60)
+        _ = await tools.call("click", ["x": 100, "y": 100])
+        #expect(text(await tools.call("type", ["text": "hi", "foreground": .bool(true)])).contains("(restore)"))
+        #expect(text(await tools.call("key", ["combo": "return", "foreground": .bool(true)])).contains("(restore)"))
     }
 
     @Test func aGeckoControlOrLinkIsStillPressed() async {
@@ -136,15 +179,6 @@ struct QuietInputTests {
         #expect(await desktop.actions == [.backgroundClick(p, "com.apple.Safari", count: 2)])
     }
 
-    @Test func aDoubleClickAnAppIgnoredBorrowsThePointer() async {
-        await desktop.quiet(app: safari, background: .unchanged)
-        _ = await tools.call("click", ["x": 100, "y": 100])
-        let out = await tools.call("click", ["x": 100, "y": 100, "count": 2])
-        #expect(text(out).contains("(restore)"))
-        let p = await clickedPoint()!
-        #expect(await desktop.actions == [.backgroundClick(p, "com.apple.Safari"), .click(p, .left, 2)])
-    }
-
     @Test func noAppUnderThePointBorrowsThePointer() async {
         let out = await tools.call("click", ["x": 100, "y": 100])
         #expect(text(out).contains("(restore)"))
@@ -153,31 +187,30 @@ struct QuietInputTests {
 
     @Test func aScrollTakesTheBackgroundRouteWhenItWorks() async {
         await desktop.quiet(app: safari, background: .changed)
-        let out = await tools.call("scroll", ["x": 100, "y": 100, "direction": "down", "amount": 3])
+        let out = await tools.call("scroll", ["x": 100, "y": 100, "direction": "down", "pixels": 320])
         #expect(text(out).contains("(bg)"))
-        guard case .backgroundScroll(_, 0, -3, "com.apple.Safari")? = await desktop.actions.first else {
+        guard case .backgroundScroll(_, 0, -360, "com.apple.Safari")? = await desktop.actions.first else {
             Issue.record("expected a background scroll")
             return
         }
         #expect(await desktop.actions.count == 1)
     }
 
-    @Test func anIgnoredScrollFallsBackAndIsRememberedApartFromClicks() async {
+    /// Nothing moving is most often the end of the page, so it takes nothing from the user, then or later.
+    @Test func aScrollThatMovesNothingIsReportedAndBorrowsNothing() async {
         await desktop.quiet(app: safari, background: .unchanged)
-        let out = await tools.call("scroll", ["x": 100, "y": 100, "direction": "up"])
-        #expect(text(out).contains("(restore)"))
-        let first = await desktop.actions
-        #expect(first.count == 2)
-        guard case .scroll(_, 0, 5) = first[1] else {
-            Issue.record("expected the pointer-borrowing scroll")
-            return
+        for _ in 1...2 {
+            let out = await tools.call("scroll", ["x": 100, "y": 100, "direction": "up"])
+            #expect(text(out).contains("(bg, nothing moved — it may already be at the end; if not, retry with foreground: true)"))
         }
-        _ = await tools.call("scroll", ["x": 100, "y": 100, "direction": "up"])
-        #expect(await desktop.actions.count == 3)
+        let quietOnly = await desktop.actions.allSatisfy { if case .backgroundScroll(_, 0, 450, _) = $0 { true } else { false } }
+        #expect(quietOnly)
+        #expect(text(await tools.call("scroll", ["x": 100, "y": 100, "direction": "up", "foreground": .bool(true)])).contains("(restore)"))
+    }
 
-        await desktop.quiet(app: safari, background: .changed)
-        let click = await tools.call("click", ["x": 100, "y": 100])
-        #expect(text(click).contains("(bg)"))
+    @Test func aScrollInIPhoneMirroringUsesTheRealPointer() async {
+        await desktop.quiet(app: TargetApp(pid: 43, bundleID: "com.apple.ScreenContinuity", window: 9, bounds: safari.bounds), background: .changed)
+        #expect(text(await tools.call("scroll", ["x": 100, "y": 100, "direction": "down"])).contains("(restore)"))
     }
 
     @Test func clicksAndScrollsMoveClaudesPointerFirst() async {
@@ -341,12 +374,6 @@ struct ProbeTests {
         probe.frame([40, 41])
         #expect(!probe.landed)
         probe.frame([2])
-        #expect(probe.landed)
-    }
-
-    @Test func aFrameOfUnknownExtentCounts() {
-        var probe = BackgroundProbe(target: 0)
-        probe.changed()
         #expect(probe.landed)
     }
 
@@ -656,21 +683,17 @@ struct TargetWindowTests {
         #expect(await actions(after: n) == [.key(try KeyCombo.parse("cmd+s"))])
     }
 
-    /// Chromium, Electron and Zen drop posted events: an app whose background click showed nothing gets its keys and
-    /// typing by lending focus, never posted into the void. Its menus still answer through Accessibility.
-    @Test func anAppThatIgnoredABackgroundClickLendsFocusForKeysAndTyping() async throws {
+    /// A click that showed nothing says nothing about typing, which has its own check: neither takes the user's focus.
+    @Test func anUnansweredBackgroundClickLeavesKeysAndTypingQuiet() async throws {
         await twoDisplays()
         await desktop.quiet(app: safari, background: .unchanged)
         _ = await tools.call("click", ["x": 100, "y": 100, "display": 2])
         let n = await desktop.actions.count
         let typed = await tools.call("type", ["text": "hi"])
-        #expect(text(typed).hasPrefix("typed 2 characters (restore)"))
+        #expect(text(typed).hasPrefix("typed 2 characters (bg)"))
         _ = await tools.call("key", ["combo": "return"])
-        await desktop.set(menu: [try KeyCombo.parse("cmd+a")])
-        _ = await tools.call("key", ["combo": "cmd+a"])
         #expect(await actions(after: n) == [
-            .lendType("hi", pid: 41, window: 7), .lendFocus(try KeyCombo.parse("return"), pid: 41, window: 7),
-            .menuShortcut(try KeyCombo.parse("cmd+a"), pid: 41),
+            .backgroundType("hi", pid: 41), .backgroundKey(try KeyCombo.parse("return"), pid: 41),
         ])
     }
 
@@ -1393,27 +1416,28 @@ struct FocusLoanTests {
         #expect(PointerLoan.idle(last: 0.05, own: nil) == 0.05)
         #expect(PointerLoan.idle(last: 0.05, own: 0.3) == 0.05, "the user typed after it")
         #expect(PointerLoan.idle(last: 0.2, own: 0.05) == 0.2, "the system didn't count it")
-        #expect(try await PointerLoan.awaitPause(within: .milliseconds(30), poll: .milliseconds(1)) { PointerLoan.idle(last: 0.02, own: 0.02) })
+        try await PointerLoan.awaitPause(within: .milliseconds(30), poll: .milliseconds(1)) { PointerLoan.idle(last: 0.02, own: 0.02) }
     }
 
     @Test func anIdleUserLendsAtOnce() async throws {
-        #expect(try await PointerLoan.awaitPause(within: .milliseconds(50), poll: .milliseconds(1)) { 10 })
+        try await PointerLoan.awaitPause(within: .milliseconds(50), poll: .milliseconds(1)) { 10 }
     }
 
     @Test func theLoanWaitsForAGapInHisTyping() async throws {
         var polls = 0
-        let paused = try await PointerLoan.awaitPause(within: .seconds(5), poll: .milliseconds(1)) {
+        try await PointerLoan.awaitPause(within: .seconds(5), poll: .milliseconds(1)) {
             polls += 1
             return polls < 4 ? 0.05 : 0.4
         }
-        #expect(paused)
         #expect(polls == 4)
     }
 
-    @Test func aBurstThatNeverPausesGoesAheadAtTheDeadline() async throws {
+    /// Going ahead mid-burst put the user's keystrokes in Claude's window.
+    @Test func aBurstThatNeverPausesIsNeverInterrupted() async {
         let start = ContinuousClock.now
-        let paused = try await PointerLoan.awaitPause(within: .milliseconds(40), poll: .milliseconds(5)) { 0.1 }
-        #expect(!paused)
+        await #expect(throws: DesktopError.self) {
+            try await PointerLoan.awaitPause(within: .milliseconds(40), poll: .milliseconds(5)) { 0.1 }
+        }
         #expect(ContinuousClock.now - start >= .milliseconds(40))
     }
 }

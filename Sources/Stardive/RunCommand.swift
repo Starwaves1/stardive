@@ -1,7 +1,7 @@
 import StardiveCore
 import Foundation
 
-/// `stardive run [--fake DIR] [--actions FILE] [--overlay SOCKET] [--followup TEXT --after N] [--results N] [--capture FILE] TASK`
+/// `stardive run [--fake DIR] [--actions FILE] [--overlay SOCKET] [--followup TEXT --after N] [--results N] [--capture FILE] [--call] TASK`
 /// (`--after 0`: send the follow-up when the first result arrives; `--capture`: append each raw result line to FILE)
 /// Headless: runs one task and prints timestamped events. Used for the fake-screen spike.
 enum RunCommand {
@@ -25,13 +25,14 @@ enum RunCommand {
             case "--overlay": options.overlay = args[i + 1]; i += 1
             case "--stop-after": stopAfter = Double(args[i + 1]); i += 1
             case "--capture": capture = args[i + 1]; i += 1
+            case "--call": options.call = true
             case "--resume": options.resume = args[i + 1]; i += 1
             case "--connector":
-                let found = ConnectorDiscovery.load { try ConnectorDiscovery.claudeList() }
+                let resolver = ServerResolver()
+                let found = resolver.addingLocalServers(to: ConnectorDiscovery.load { try ConnectorDiscovery.claudeList() })
                 let all = found.connectors
                 options.connectors = all.filter { $0.name.lowercased() == args[i + 1].lowercased() }
                 options.hiddenConnectors = all.filter { !options.connectors.contains($0) }
-                let resolver = ServerResolver()
                 options.servers = Dictionary(uniqueKeysWithValues: options.connectors.compactMap { c in resolver.definition(for: c).map { (c.id, $0) } })
                 options.catalog = ConnectorCatalog.text(found, always: [], tools: [])
                 i += 1

@@ -46,6 +46,19 @@ struct InputGateTests {
         #expect(sink.lines.contains("waited while the user talked"))
     }
 
+    /// The user starts talking while the screen watcher warms up, after the first check.
+    @Test func aVoiceHoldThatBeginsWhileAnActionWarmsUpStillHoldsItBack() async {
+        let overlay = overlay
+        await desktop.onStart { await overlay.pause(true) }
+        let tools = tools()
+        let call = Task { await tools.call("click", ["x": 10, "y": 10]) }
+        try? await Task.sleep(for: .milliseconds(60))
+        #expect(await desktop.actions.isEmpty)
+        await overlay.pause(false)
+        #expect(await !call.value.isError)
+        #expect(await desktop.actions.count == 1)
+    }
+
     @Test(arguments: [0, 1]) func windowChangesRefuseWhileARequestWaits(_ which: Int) async {
         await spotify()
         await overlay.ask()

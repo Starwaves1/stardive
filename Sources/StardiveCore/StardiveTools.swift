@@ -78,7 +78,9 @@ public struct StardiveTools: Sendable {
             "x": number("x in screenshot pixels"),
             "y": number("y in screenshot pixels"),
             "direction": .object(["type": "string", "enum": ["up", "down", "left", "right"]]),
-            "amount": .object(["type": "integer", "minimum": 1, "maximum": 30, "description": "lines, default 5"]),
+            "pixels": .object(["type": "integer", "minimum": 1, "maximum": 3000,
+                               "description": "how far the content moves, in screenshot pixels; default 400. Read it off the screenshot: a little less than the scrolling area's height shows the next page"]),
+            "foreground": foregroundParam,
         ], ["x", "y", "direction"]),
         tool("drag", "Press at one point, move to another, release.", [
             "display": displayParam,
@@ -159,6 +161,11 @@ public struct StardiveTools: Sendable {
         do {
             if Self.gatedTools.contains(name) { try await waitWhileHeTalks() }
             var display = try await target(name, args)
+            if Self.inputTools.contains(name) {
+                await desktop.actionWillStart(display: display.id)
+                // That can take half a second: the user may have started talking since.
+                try await waitWhileHeTalks()
+            }
             var summary = try await perform(name, args, &display)
             var settled: Settler.Outcome?
             if Self.inputTools.contains(name) {
@@ -168,7 +175,7 @@ public struct StardiveTools: Sendable {
             } else if ["draw_shape", "draw_text", "say", "clear_drawings"].contains(name) {
                 try await Task.sleep(for: settle)
             }
-            if name != "screenshot" { log(summary) }
+            if name != "screenshot" { log(Self.withoutTitles(summary, of: name)) }
             let shot = try await desktop.screenshot(display: display.id)
             let g = shot.geometry
             var unsettled = false
@@ -300,6 +307,17 @@ public struct StardiveTools: Sendable {
         return quiet.target
     }
 
+    /// What the log keeps of a window tool's answer: titles hold the user's mail address, page and chat names.
+    private static func withoutTitles(_ summary: String, of tool: String) -> String {
+        switch tool {
+        case "windows": summary == "no windows" ? summary : "listed windows"
+        case "move_window": "moved a window"
+        case "set_fullscreen": "changed full screen"
+        case "displays": "listed displays"
+        default: summary
+        }
+    }
+
     private func describe(_ d: DisplayInfo) -> String {
         "\(d.name) (display \(d.id)\(d.isMain ? ", main" : ""))"
     }
@@ -364,7 +382,8 @@ public struct StardiveTools: Sendable {
         case "scroll":
             let (x, y) = (try num(args, "x"), try num(args, "y"))
             let point = try await map(x, y, display)
-            let amount = min(max(args["amount"]?.int ?? 5, 1), 30)
+            let pixels = min(max(args["pixels"]?.int ?? 400, 1), 3000)
+            let amount = max(Int((Double(pixels) / (try await desktop.geometry(display: display.id)).scale).rounded()), 1)
             let (dx, dy): (Int, Int) = switch args["direction"]?.string {
             case "up": (0, amount)
             case "down": (0, -amount)
@@ -373,8 +392,9 @@ public struct StardiveTools: Sendable {
             default: throw DesktopError("direction must be up, down, left or right")
             }
             await showCursor(at: point, .scroll(dx: dx, dy: dy))
-            let route = try await quiet.scroll(desktop, at: point, dx: dx, dy: dy, display: display.id, log: log)
-            return "scroll \(args["direction"]?.string ?? "") \(amount) at (\(Int(x)), \(Int(y))) (\(route.rawValue))"
+            let route = try await quiet.scroll(desktop, at: point, dx: dx, dy: dy, display: display.id,
+                                               foreground: args["foreground"] == .bool(true))
+            return "scroll \(args["direction"]?.string ?? "") \(pixels) px at (\(Int(x)), \(Int(y))) (\(route.rawValue))"
         case "drag":
             let from = try await map(try num(args, "from_x"), try num(args, "from_y"), display)
             let to = try await map(try num(args, "to_x"), try num(args, "to_y"), display)

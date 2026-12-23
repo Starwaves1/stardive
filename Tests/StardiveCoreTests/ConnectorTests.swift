@@ -132,7 +132,7 @@ struct ConnectorTests {
         let args = ClaudeCommand.arguments(mcpExecutable: "/x", mcpArguments: [], connectors: notion, hiddenConnectors: all.filter { $0.name != "Notion" })
         #expect(!args.contains("--strict-mcp-config"))
         let allowed = args[args.firstIndex(of: "--allowedTools")! + 1]
-        #expect(allowed == "mcp__stardive,Bash,mcp__claude_ai_Notion")
+        #expect(allowed == "mcp__stardive,Bash,WebSearch,mcp__claude_ai_Notion")
         let hidden = args[args.firstIndex(of: "--disallowedTools")! + 1].split(separator: ",")
         #expect(hidden.count == 7)
         #expect(args[args.firstIndex(of: "--setting-sources")! + 1] == "project")
@@ -260,6 +260,32 @@ struct ServerResolverTests {
         let def = try fixture().definition(for: Connector(name: "linear", kind: .server))
         #expect(def?["url"] == "https://example.invalid/mcp")
         #expect(def?["headers"]?["Authorization"] == "Bearer FAKE")
+    }
+
+    @Test func ardiaIsOfferedOnceWhenItsCLIIsInstalled() throws {
+        let resolver = try fixture()
+        let notion = ConnectorDiscovery.Found(connectors: [Connector(name: "Notion")], failed: false)
+        #expect(resolver.addingLocalServers(to: notion) == notion)
+
+        try write(".local/bin/ardia", "#!/bin/sh\n")
+        let cli = home.appending(path: ".local/bin/ardia").path
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli)
+        let found = resolver.addingLocalServers(to: notion)
+        #expect(found.connectors.map(\.id) == ["claude_ai_Notion", "ardia"])
+        #expect(resolver.addingLocalServers(to: found) == found)
+        let def = resolver.definition(for: try #require(found.connectors.last))
+        #expect(def?["command"] == .string(cli))
+        #expect(def?["args"] == ["--session", "stardive", "mcp"])
+
+        let failed = ConnectorDiscovery.Found(connectors: [], failed: true)
+        #expect(resolver.addingLocalServers(to: failed) == failed)
+    }
+
+    @Test func hisOwnArdiaEntryWins() throws {
+        try write(".local/bin/ardia", "#!/bin/sh\n")
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: home.appending(path: ".local/bin/ardia").path)
+        try write(".claude.json", #"{"mcpServers": {"ardia": {"command": "/opt/ardia", "args": ["mcp"]}}}"#)
+        #expect(ServerResolver(home: home).definition(for: Connector(name: "ardia", kind: .server))?["command"] == "/opt/ardia")
     }
 
     @Test func pluginServersComeFromTheirPluginWithItsRootFilledIn() throws {

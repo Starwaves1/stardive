@@ -139,13 +139,15 @@ public struct UsageMeter: Sendable {
 }
 
 /// A session's first result writing far more to the cache than Stardive's own setup does (~13k tokens with Stardive's argv)
-/// means something extra loaded, such as connectors or a full toolset by mistake.
+/// means something extra loaded, such as connectors or a full toolset by mistake. That result covers the whole first turn,
+/// so each step's screenshot and answer (up to 3.7k tokens a step in 57 sessions) is allowed for.
 public enum UsageGuard {
     public static let heavyStart = 30_000
+    static let perStep = 4_000
 
     public static func heavyStart(_ record: UsageRecord) -> String? {
         let written = record.tokens.cacheWrite5m + record.tokens.cacheWrite1h
-        return written > heavyStart ? "heavy session start: \(UsageRecord.count(written)) tokens cached" : nil
+        return written > heavyStart + record.steps * perStep ? "heavy session start: \(UsageRecord.count(written)) tokens cached" : nil
     }
 }
 

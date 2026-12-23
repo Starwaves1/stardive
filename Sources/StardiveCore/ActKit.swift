@@ -70,7 +70,7 @@ public enum ActKit {
     def click(x, y, button="left", count=1, foreground=False): return act("click", x=x, y=y, button=button, count=count, foreground=foreground)
     def type(text, foreground=False): return act("type", text=text, foreground=foreground)
     def key(combo, foreground=False): return act("key", combo=combo, foreground=foreground)
-    def scroll(x, y, direction, amount=5): return act("scroll", x=x, y=y, direction=direction, amount=amount)
+    def scroll(x, y, direction, pixels=400, foreground=False): return act("scroll", x=x, y=y, direction=direction, pixels=pixels, foreground=foreground)
     def drag(from_x, from_y, to_x, to_y): return act("drag", from_x=from_x, from_y=from_y, to_x=to_x, to_y=to_y)
     def open_app(name): return act("open_app", name=name)
     def open_url(url): return act("open_url", url=url)

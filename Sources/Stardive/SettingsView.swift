@@ -50,6 +50,7 @@ struct SettingsForm: View {
                     Text("Wispr Flow").tag(VoiceEngine.wispr)
                     Text("Apple on-device").tag(VoiceEngine.apple)
                 }
+                note("Applies to hold to talk. Calls always use Apple on-device.")
                 Picker("Hold to talk", selection: $settings.talkKey) {
                     ForEach(TalkKey.allCases, id: \.self) { Text($0.label).tag($0) }
                 }

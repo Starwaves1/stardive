@@ -160,7 +160,7 @@ struct PushToTalkTests {
 
     var talk: PushToTalk { talk(pasteDeadline: .milliseconds(300)) }
 
-    func talk(pasteDeadline: Duration) -> PushToTalk {
+    func talk(pasteDeadline: Duration, tap: Duration = .zero) -> PushToTalk {
         var timing = PushToTalk.Timing()
         timing.keyWait = .seconds(1)
         timing.focusRetry = .milliseconds(50)
@@ -169,6 +169,7 @@ struct PushToTalkTests {
         timing.restartGrace = .milliseconds(150)
         timing.finishCeiling = .milliseconds(500)
         timing.poll = .milliseconds(5)
+        timing.tap = tap
         let engine = engine
         return PushToTalk(wispr: wispr, panel: panel, focus: focus, apple: apple, engine: { engine }, timing: timing, log: lines.write)
     }
@@ -737,12 +738,85 @@ struct PushToTalkTests {
         #expect(!talk.holdsFocus)
     }
 
+    /// A stray tap of the talk key: nothing to wait for, nothing to say, and focus never leaves the user's app.
+    @Test func aTapEndsAtOnceWithoutAWord() async throws {
+        focus.frontPID = 7
+        let talk = talk(pasteDeadline: .seconds(3), tap: .milliseconds(350))
+        try talk.begin()
+        let start = ContinuousClock.now
+        #expect(await talk.end() == .dropped)
+        #expect(ContinuousClock.now - start < .seconds(1))
+        #expect(wispr.calls == ["start", "stop elsewhere"])
+        #expect(!panel.events.contains("focus"))
+        #expect(!talk.gatesInput)
+    }
+
+    /// The key bounced (the user's log, 2026-12-22): let go, then down and up again before Wispr was stopped. Wispr still holds the
+    /// first hold's words, so the second press is no stray tap: its stop must go into the panel, and the words are sent.
+    @Test func aTapRightAfterAHoldKeepsThatHoldsWords() async throws {
+        panel.keyDelay = .milliseconds(100)
+        wispr.pastes = ["real words"]
+        let talk = talk(pasteDeadline: .milliseconds(300), tap: .milliseconds(60))
+        try talk.begin()
+        try await Task.sleep(for: .milliseconds(80))
+        let first = Task { await talk.end() }
+        try? await Task.sleep(for: .milliseconds(10))
+        try talk.begin()
+        let second = await talk.end()
+        #expect([await first.value, second].compactMap(\.heard?.text) == ["real words"])
+        #expect(panel.strays.isEmpty)
+    }
+
+    /// Stray taps while a real hold's paste is still on its way: each supersedes the last, and the user's words are still sent, once.
+    @Test(arguments: [1, 2, 3]) func tapsWhileAPasteIsOwedKeepTheWords(_ taps: Int) async throws {
+        wispr.pastes = ["real words"]
+        wispr.pasteDelay = .milliseconds(250)
+        let talk = talk(pasteDeadline: .seconds(1), tap: .milliseconds(60))
+        try talk.begin()
+        try await Task.sleep(for: .milliseconds(80))
+        var outcomes = [Task { await talk.end() }]
+        #expect(await until { wispr.calls.last == "stop into panel" })
+        wispr.pastes = []
+        for _ in 0..<taps {
+            try talk.begin()
+            try? await Task.sleep(for: .milliseconds(10))
+            outcomes.append(Task { await talk.end() })
+            try? await Task.sleep(for: .milliseconds(30))
+        }
+        var heard: [String] = []
+        for outcome in outcomes { if let text = await outcome.value.heard?.text { heard.append(text) } }
+        #expect(heard == ["real words"])
+        #expect(panel.strays.isEmpty)
+    }
+
+    /// Wispr was left listening because the panel never took focus; a stray tap later must not paste that into the user's app.
+    @Test func aTapOverAStrandedHoldKeepsItsWords() async throws {
+        panel.keyDelay = nil
+        wispr.pastes = ["real words"]
+        let talk = talk(pasteDeadline: .milliseconds(300), tap: .milliseconds(60))
+        try talk.begin()
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(await talk.end() == .nothing)
+        panel.keyDelay = .zero
+        try talk.begin()
+        #expect(await talk.end() == .heard(PushToTalk.Heard("real words", .wispr)))
+        #expect(panel.strays.isEmpty)
+    }
+
+    @Test func aHoldLongerThanATapIsHeard() async throws {
+        let talk = talk(pasteDeadline: .milliseconds(300), tap: .milliseconds(20))
+        try talk.begin()
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari", .wispr)))
+    }
+
     @Test func defaultTimingSettlesFastButWaitsForSlowWispr() {
         let timing = PushToTalk.Timing()
         #expect(timing.settle == .milliseconds(100))
         #expect(timing.pasteDeadline == .seconds(3))
         #expect(timing.restartGrace == .milliseconds(600))
         #expect(timing.keyWait == .seconds(1))
+        #expect(timing.tap == .milliseconds(350))
     }
 
     /// The first hold's Wispr was never stopped (its panel wasn't key yet), so Wispr kept listening through the new

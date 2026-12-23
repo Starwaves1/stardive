@@ -113,6 +113,9 @@ public enum StepSummary {
         case "Bash":
             let command = (input["command"]?.string ?? "").split(whereSeparator: \.isNewline).joined(separator: " ")
             return "ran " + (command.count > 60 ? String(command.prefix(59)) + "…" : command)
+        case "WebSearch":
+            let query = input["query"]?.string ?? ""
+            return "searched the web for '\(query.count > 40 ? String(query.prefix(39)) + "…" : query)'"
         case "request_connector": return "asked for \(input["name"]?.string ?? "a connector")"
         case "say", "memory_list", "memory_read", "memory_search": return nil
         case "memory_write", "memory_append": return "remembered \(input["path"]?.string ?? "")"

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Append-only debug log of actions. Callers never pass typed text or speech.
+/// Append-only debug log of actions, one line each. Callers never pass typed text, speech or window titles.
 public final class StardiveLog: @unchecked Sendable {
     public static let shared = StardiveLog(url: StardiveLog.directory.appending(path: "stardive.log"))
 
@@ -18,7 +18,7 @@ public final class StardiveLog: @unchecked Sendable {
     }
 
     public func write(_ source: String, _ message: String) {
-        let line = Data("\(formatter.string(from: Date())) [\(source) \(getpid())] \(message)\n".utf8)
+        let line = Data("\(formatter.string(from: Date())) [\(source) \(getpid())] \(message.replacing("\n", with: " | "))\n".utf8)
         lock.withLock {
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             if let handle = try? FileHandle(forWritingTo: url) {

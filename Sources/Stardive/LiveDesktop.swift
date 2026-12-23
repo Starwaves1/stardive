@@ -23,20 +23,16 @@ struct LiveDesktop: Desktop {
 
     /// Only changes inside `focus` (Claude's window), else the frontmost window, count.
     func settle(display: UInt32, focus: CGRect?) async -> Settler.Outcome {
-        let frame = CGDisplayBounds(display)
-        return await changes.settle(display: display, focus: Self.cells(of: focus ?? Self.frontWindow()?.bounds, on: display),
-                                    points: frame.size, scale: Self.scale(of: display))
+        await changes.settle(display: display, focus: Self.cells(of: focus ?? Self.frontWindow()?.bounds, on: display))
     }
+
+    func actionWillStart(display: UInt32) async { await changes.actionWillStart(display: display) }
 
     /// The settle grid's cells under `window` on `display`, or nil (everything counts) when it isn't there.
     private static func cells(of window: CGRect?, on display: UInt32) -> Set<Int>? {
         let frame = CGDisplayBounds(display)
         guard let r = window?.intersection(frame), !r.isNull, !r.isEmpty else { return nil }
         return DirtyCells.cells(in: [r.offsetBy(dx: -frame.minX, dy: -frame.minY)], source: frame.size)
-    }
-
-    private static func scale(of display: UInt32) -> Double {
-        Double(CGDisplayPixelsWide(display)) / max(CGDisplayBounds(display).width, 1)
     }
 
     func displays() -> [DisplayInfo] {
@@ -100,11 +96,13 @@ struct LiveDesktop: Desktop {
     }
 
     func change(window app: String, title: String?, _ change: WindowChange) async throws -> WindowInfo {
-        guard let running = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName?.lowercased() == app.lowercased() }) else {
-            throw DesktopError("\(app) isn't running")
+        let shown = await self.window(ofApp: app, title: title, within: .zero)
+        guard let pid = shown?.pid ?? Self.runningPID(named: app) else { throw DesktopError("\(app) isn't running") }
+        // By title first: a minimized window isn't among those shown, and another of the app's would be taken instead.
+        guard let window = title.flatMap({ WindowAX.window(pid: pid, titled: $0) }) ?? shown.flatMap({ WindowAX.window(pid: pid, id: $0.window) })
+            ?? WindowAX.window(pid: pid, title: title) else {
+            throw DesktopError("no \(app) window found")
         }
-        let pid = running.processIdentifier
-        guard let window = WindowAX.window(pid: pid, title: title) else { throw DesktopError("no \(app) window found") }
         switch change {
         case .move(let to):
             if WindowAX.isFullscreen(window) {
@@ -138,12 +136,16 @@ struct LiveDesktop: Desktop {
                           display: DisplayChoice.holding(frame, in: displays())?.id, fullscreen: WindowAX.isFullscreen(window))
     }
 
-    func click(at point: CGPoint, button: MouseButton, count: Int) async throws {
-        let (down, up, cgButton): (CGEventType, CGEventType, CGMouseButton) = switch button {
+    private static func events(_ button: MouseButton) -> (down: CGEventType, up: CGEventType, button: CGMouseButton) {
+        switch button {
         case .left: (.leftMouseDown, .leftMouseUp, .left)
         case .right: (.rightMouseDown, .rightMouseUp, .right)
         case .middle: (.otherMouseDown, .otherMouseUp, .center)
         }
+    }
+
+    func click(at point: CGPoint, button: MouseButton, count: Int) async throws {
+        let (down, up, cgButton) = Self.events(button)
         try await borrowingPointer(keepingMenusOpen: true) {
             try await focusWindow(at: point)
             try post(mouse: .mouseMoved, at: point, button: cgButton)
@@ -163,15 +165,17 @@ struct LiveDesktop: Desktop {
         guard let target = await app(at: point) else { return }
         _ = await FocusLoan.take(target.pid, window: target.window, LiveFocus())
         if let now = await app(at: point), now.window != target.window {
-            throw DesktopError("another window came to the front at that point; take a screenshot and try again")
+            throw DesktopError(Self.covered)
         }
     }
+
+    private static let covered = "another window came to the front at that point; take a screenshot and try again"
 
     /// How long the borrowed pointer rests on its target before the input, so hover-driven UI sees it arrive.
     static let dwell: Duration = .milliseconds(20)
 
     /// Lends `body` the user's pointer and keyboard focus. Waits while the user physically holds a button and gives up if the user still
-    /// does, so the user's own drag or selection is never cut, and waits (briefly) for a gap in the user's typing and clicking. Then puts
+    /// does, so the user's own drag or selection is never cut, and does the same for a gap in the user's typing and mouse use. Then puts
     /// the pointer back where the user left it and moves it there once, so hover state at the target clears, and gives focus
     /// back to the app the user was in if the input took it, unless (`keepingMenusOpen`, for a click) the click left a menu of
     /// the app it went to open: reactivating the user's app would close it before Claude's next click. Focus the user took back himself
@@ -181,11 +185,7 @@ struct LiveDesktop: Desktop {
         try await PointerLoan.awaitRelease {
             buttons.contains { CGEventSource.buttonState(.hidSystemState, button: $0) }
         }
-        try await PointerLoan.awaitPause {
-            [CGEventType.keyDown, .leftMouseDown, .rightMouseDown].map {
-                PointerLoan.idle(last: CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0), own: OwnInput.age(of: $0))
-            }.min()!
-        }
+        try await Self.awaitHisPause()
         let saved = CGEvent(source: nil)?.location
         let savedApp = Self.focusedPID()
         var failure: Error?
@@ -209,6 +209,14 @@ struct LiveDesktop: Desktop {
         if let failure { throw failure }
     }
 
+    private static func awaitHisPause() async throws {
+        try await PointerLoan.awaitPause {
+            [CGEventType.keyDown, .leftMouseDown, .rightMouseDown, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .scrollWheel].map {
+                PointerLoan.idle(last: CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0), own: OwnInput.age(of: $0))
+            }.min()!
+        }
+    }
+
     /// Reactivates the app the user was in when a borrowed input left another app frontmost, and makes sure it took: macOS
     /// may refuse an activation asked for by this inactive process, so Accessibility forces it then.
     private func giveFocusBack(to saved: pid_t?) async {
@@ -223,7 +231,7 @@ struct LiveDesktop: Desktop {
     }
 
     /// Every on-screen window, any layer, as the menu check reads them.
-    private static func listedWindows() -> [ListedWindow] {
+    fileprivate static func listedWindows() -> [ListedWindow] {
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         return list.compactMap { w in
             guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, let layer = w[kCGWindowLayer as String] as? Int,
@@ -287,39 +295,35 @@ struct LiveDesktop: Desktop {
     /// in its own coordinates, read live just before posting so a retiled window never gets a stale point: AppKit and
     /// WebKit then handle them in place, without activating the app or moving the user's pointer. A text input clicked this way
     /// also gets Accessibility focus, so web fields take the typing posted after it.
-    func backgroundClick(at point: CGPoint, count: Int, in app: TargetApp, display: UInt32, probe: Duration) async throws -> BackgroundOutcome {
+    func wake(_ window: TargetApp) async -> Bool { await WindowWaker.shared.wake(window) }
+
+    /// A right-click may open a menu, which takes the keyboard for as long as it is open, so it waits for a gap first.
+    func backgroundClick(at point: CGPoint, button: MouseButton, count: Int, in app: TargetApp, display: UInt32, probe: Duration) async throws -> BackgroundOutcome {
+        if button == .right {
+            try await Self.awaitHisPause()
+            if let now = await self.app(at: point), now.window != app.window { throw DesktopError(Self.covered) }
+        }
         guard WindowTarget.available, let live = await self.app(at: point), live.pid == app.pid, !Self.isFilePanel(live) else { return .skipped }
+        let (down, up, cgButton) = Self.events(button)
         let frame = CGDisplayBounds(display)
         let target = DirtyCells.cell(at: CGPoint(x: point.x - frame.minX, y: point.y - frame.minY), source: frame.size)
-        return try await changes.probe(display: display, focus: Self.cells(of: live.bounds, on: display), target: target,
-                                       points: frame.size, scale: Self.scale(of: display), within: probe) {
-            try postToWindow(mouseEvent(.mouseMoved, at: point, button: .left), live, at: point)
+        return try await changes.probe(display: display, focus: Self.cells(of: live.bounds, on: display), target: target, within: probe) {
+            try WindowTarget.post(mouseEvent(.mouseMoved, at: point, button: .left), live, at: point)
             try await Task.sleep(for: .milliseconds(15))
             for n in 1...max(count, 1) {
-                for type in [CGEventType.leftMouseDown, .leftMouseUp] {
-                    try postToWindow(mouseEvent(type, at: point, button: .left, clickState: n), live, at: point)
+                for type in [down, up] {
+                    try WindowTarget.post(mouseEvent(type, at: point, button: cgButton, clickState: n), live, at: point)
                 }
             }
-            Self.focusTextInput(at: point, pid: live.pid)
+            if button == .left { Self.focusTextInput(at: point, pid: live.pid) }
         }
     }
 
     func backgroundScroll(at point: CGPoint, dx: Int, dy: Int, in app: TargetApp, display: UInt32, probe: Duration) async throws -> BackgroundOutcome {
         guard WindowTarget.available, let live = await self.app(at: point), live.pid == app.pid, !Self.isFilePanel(live) else { return .skipped }
-        return try await changes.probe(display: display, focus: Self.cells(of: live.bounds, on: display), target: nil,
-                                       points: CGDisplayBounds(display).size, scale: Self.scale(of: display), within: probe) {
-            try postToWindow(scrollEvent(at: point, dx: dx, dy: dy), live, at: point)
+        return try await changes.probe(display: display, focus: Self.cells(of: live.bounds, on: display), target: nil, within: probe) {
+            try WindowTarget.post(scrollEvent(at: point, dx: dx, dy: dy), live, at: point)
         }
-    }
-
-    /// Posts `event` to `window`'s app alone, addressed to that window at `point` (global).
-    private func postToWindow(_ event: CGEvent, _ window: TargetApp, at point: CGPoint) {
-        event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window.window))
-        event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window.window))
-        WindowTarget.apply(event, windowID: window.window,
-                           localPoint: CGPoint(x: point.x - window.bounds.minX, y: point.y - window.bounds.minY))
-        event.setIntegerValueField(.eventSourceUserData, value: stardiveEventTag)
-        event.postToPid(window.pid)
     }
 
     /// An Open or Save panel, a sheet or its own window: another process (AppKit's openAndSavePanelService) draws it, so what
@@ -346,7 +350,7 @@ struct LiveDesktop: Desktop {
     }
 
     func key(_ combo: KeyCombo) async throws {
-        try key(combo, to: nil)
+        try await key(combo, to: nil)
     }
 
     /// Straight into `pid`'s focused field: the keys never pass through the frontmost app, so the user's keyboard stays the user's.
@@ -357,14 +361,16 @@ struct LiveDesktop: Desktop {
 
     func backgroundType(_ text: String, in window: TargetWindow, probe: Duration) async throws -> BackgroundOutcome {
         guard let display = window.displayID else { return .skipped }
-        return try await changes.probe(display: display, focus: Self.cells(of: window.bounds, on: display), target: nil,
-                                       points: CGDisplayBounds(display).size, scale: Self.scale(of: display), within: probe) {
+        return try await changes.probe(display: display, focus: Self.cells(of: window.bounds, on: display), target: nil, within: probe) {
             try await keepingFocus(from: window.pid, when: Self.endsInReturn(text)) { try await type(text, to: window.pid) }
         }
     }
 
+    /// A new tab or window may bring its app forward for a moment (Chrome's ⌘T: 120 ms), so it waits for a gap first.
     func backgroundKey(_ combo: KeyCombo, to pid: Int32) async throws -> Bool {
-        try await keepingFocus(from: pid, when: combo.isReturn) { try key(combo, to: pid) }
+        let mayComeForward = combo.changesWindow || combo == .goToFolder && NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.finder"
+        if mayComeForward { try await Self.awaitHisPause() }
+        try await keepingFocus(from: pid, when: combo.isReturn || mayComeForward) { try await key(combo, to: pid) }
         return true
     }
 
@@ -373,8 +379,8 @@ struct LiveDesktop: Desktop {
     /// How long an app gets to come forward by itself after a return posted to it in the background.
     static let selfActivation: Duration = .milliseconds(300)
 
-    /// Runs `post`, input for `pid` alone. When it holds a return (`mayActivate`) the app may bring itself forward, as Zen
-    /// does once its address bar navigates: focus then goes back to the app the user was in.
+    /// Runs `post`, input for `pid` alone. After a return or a new window (`mayActivate`) the app may bring itself forward,
+    /// as Zen does once its address bar navigates and Chrome does with a new window: focus then goes back to the app the user was in.
     private func keepingFocus(from pid: pid_t, when mayActivate: Bool, _ post: () async throws -> Void) async throws {
         let saved = mayActivate ? Self.focusedPID() : nil
         try await post()
@@ -433,7 +439,7 @@ struct LiveDesktop: Desktop {
     private func type(_ text: String, to pid: pid_t?) async throws {
         for char in text {
             if char == "\n" || char == "\r" {
-                try key(KeyCombo(keyCode: 36), to: pid)
+                try await key(KeyCombo(keyCode: 36), to: pid)
                 continue
             }
             let units = Array(String(char).utf16)
@@ -449,15 +455,25 @@ struct LiveDesktop: Desktop {
         }
     }
 
-    private func key(_ combo: KeyCombo, to pid: pid_t?) throws {
-        for isDown in [true, false] {
-            guard let event = CGEvent(keyboardEventSource: privateSource(), virtualKey: combo.keyCode, keyDown: isDown) else {
+    /// To the frontmost app (nil) as a keyboard sends it, modifier keys and all: iPhone Mirroring passes each key on by
+    /// itself, and typed the letter of a ⌘A whose ⌘ was only a flag. To one app alone, the flag has always been enough.
+    private func key(_ combo: KeyCombo, to pid: pid_t?) async throws {
+        let strokes = pid == nil ? combo.strokes : combo.strokes.filter { !$0.isModifier }
+        let events = try strokes.map { stroke in
+            guard let event = CGEvent(keyboardEventSource: privateSource(), virtualKey: stroke.keyCode, keyDown: stroke.isDown) else {
                 throw DesktopError("cannot create key event")
             }
-            event.flags = combo.flags
+            event.flags = stroke.flags
+            return event
+        }
+        for (i, event) in events.enumerated() {
+            // Never cut short by a cancel: a modifier left down would change the user's next key.
+            if i > 0, events.count > 2 { try? await Task.sleep(for: Self.strokeGap) }
             tagAndPost(event, to: pid)
         }
     }
+
+    private static let strokeGap: Duration = .milliseconds(8)
 
     func scroll(at point: CGPoint, dx: Int, dy: Int) async throws {
         try await borrowingPointer {
@@ -467,8 +483,9 @@ struct LiveDesktop: Desktop {
         }
     }
 
+    /// In pixels: every app moves by exactly that much, where a "line" is 10 to 40 points depending on the app.
     private func scrollEvent(at point: CGPoint, dx: Int, dy: Int) throws -> CGEvent {
-        guard let event = CGEvent(scrollWheelEvent2Source: privateSource(), units: .line, wheelCount: 2,
+        guard let event = CGEvent(scrollWheelEvent2Source: privateSource(), units: .pixel, wheelCount: 2,
                                   wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0)
         else { throw DesktopError("cannot create scroll event") }
         event.location = point
@@ -576,6 +593,12 @@ struct LiveDesktop: Desktop {
         }
     }
 
+    /// A running app by any of its names, for one with no window on screen. An app that quit can linger in this process's
+    /// list with pid -1.
+    private static func runningPID(named app: String) -> pid_t? {
+        NSWorkspace.shared.runningApplications.map(\.processIdentifier).first { $0 > 0 && names(of: $0).contains(app.lowercased()) }
+    }
+
     /// What `pid`'s app goes by, lowercased: its name, bundle name and display name, .app file name, executable, and
     /// bundle id.
     private static func names(of pid: pid_t) -> Set<String> {
@@ -670,6 +693,106 @@ enum OwnInput {
     }
 }
 
+/// Makes a window act as its active app's key window without giving it the user's keyboard. AppKit learns that it became active
+/// from an event record the window server sends it; this posts that record to Claude's app alone, so the window server
+/// still sends the user's keys to the app the user is in. The app then swallows one click as the one that activated it, so it gets one
+/// just outside its window. Measured 2026-12-23 with someone typing throughout: Zen, Chrome, WebKit.
+/// Asleep again after `idle`, or an app would go on taking the user's absence for attention (chats marked read). That outlasts a
+/// wait for the user's pause and Claude's next step, since falling asleep closes a pop-up list or an address bar Claude just opened.
+private actor WindowWaker {
+    static let shared = WindowWaker()
+    static let idle: Duration = .seconds(30)
+
+    private var awake: TargetApp?
+    private var bedtime: Task<Void, Never>?
+
+    func wake(_ window: TargetApp) async -> Bool {
+        // The user's own app: nothing to wake, and a record would move the user's keyboard between its windows.
+        if LiveDesktop.focusedPID() == window.pid { return LiveDesktop.keyWindow(of: window.pid) == window.window }
+        bedtime?.cancel()
+        if let awake, awake.pid != window.pid { sleep(awake) }
+        // Half awake is asleep: it would go on acting active with nothing to end it.
+        guard await rouse(window) else { sleep(window); return false }
+        awake = window
+        bedtime = Task {
+            repeat { try? await Task.sleep(for: Self.idle) } while !Task.isCancelled && FocusLoan.menuOpen(by: window.pid, in: LiveDesktop.listedWindows())
+            if !Task.isCancelled { self.sleep(window) }
+        }
+        return true
+    }
+
+    private func rouse(_ window: TargetApp) async -> Bool {
+        if Self.isAwake(window) { return true }
+        guard WindowTarget.available, EventRecord.activated.post(to: window),
+              await FocusLoan.holds(within: .milliseconds(200), poll: .milliseconds(5), { WindowAX.isFrontmost(pid: window.pid) == true })
+        else { return false }
+        // A native app wakes with the key window it had before, whichever one the record names.
+        if !Self.isAwake(window) {
+            guard EventRecord.keyWindowDown.post(to: window), EventRecord.keyWindowUp.post(to: window),
+                  await FocusLoan.holds(within: .milliseconds(200), poll: .milliseconds(5), { Self.isAwake(window) })
+            else { return false }
+        }
+        try? await Task.sleep(for: .milliseconds(50))
+        let outside = CGPoint(x: window.bounds.minX - 1, y: window.bounds.minY - 1)
+        for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+            guard let event = CGEvent(mouseEventSource: privateSource(), mouseType: type, mouseCursorPosition: outside, mouseButton: .left) else { return false }
+            event.setIntegerValueField(.mouseEventClickState, value: 1)
+            event.flags = []
+            WindowTarget.post(event, window, at: outside)
+        }
+        try? await Task.sleep(for: .milliseconds(100))
+        return true
+    }
+
+    private static func isAwake(_ window: TargetApp) -> Bool {
+        WindowAX.isFrontmost(pid: window.pid) == true && LiveDesktop.keyWindow(of: window.pid) == window.window
+    }
+
+    private func sleep(_ window: TargetApp) {
+        awake = nil
+        guard LiveDesktop.focusedPID() != window.pid else { return }
+        _ = EventRecord.deactivated.post(to: window)
+    }
+}
+
+/// Event records as the window server sends them to an app whose window comes to or leaves the front, posted to that app
+/// alone. The key-window pair is a press and release at no point in the window: it makes the window key and clicks nothing.
+private enum EventRecord {
+    case activated, deactivated, keyWindowDown, keyWindowUp
+
+    private typealias PostRecord = @convention(c) (UnsafeRawPointer, UnsafePointer<UInt8>) -> Int32
+    private typealias ProcessForPID = @convention(c) (pid_t, UnsafeMutableRawPointer) -> Int32
+    /// Private SkyLight call; looked up at run time so a macOS without it falls back to borrowing focus.
+    private static let postRecord: PostRecord? = {
+        guard let skyLight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+              let symbol = dlsym(skyLight, "SLPSPostEventRecordTo") else { return nil }
+        return unsafeBitCast(symbol, to: PostRecord.self)
+    }()
+    private static let processForPID: ProcessForPID? = {
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "GetProcessForPID") else { return nil }
+        return unsafeBitCast(symbol, to: ProcessForPID.self)
+    }()
+
+    func post(to window: TargetApp) -> Bool {
+        guard let postRecord = Self.postRecord, let processForPID = Self.processForPID else { return false }
+        var process: UInt64 = 0
+        guard withUnsafeMutableBytes(of: &process, { processForPID(window.pid, $0.baseAddress!) }) == 0 else { return false }
+        var record = [UInt8](repeating: 0, count: 0xf8)
+        record[0x04] = 0xf8  // its length
+        switch self {
+        case .activated, .deactivated:
+            record[0x08] = 0x0d  // NSEvent.EventType.appKitDefined
+            record[0x8a] = self == .activated ? 1 : 2  // its subtype: applicationActivated, applicationDeactivated
+        case .keyWindowDown, .keyWindowUp:
+            record[0x08] = self == .keyWindowDown ? 1 : 2  // leftMouseDown, leftMouseUp
+            record[0x3a] = 0x10
+            record.replaceSubrange(0x20..<0x30, with: repeatElement(0xff, count: 16))  // its location: not a number
+        }
+        withUnsafeBytes(of: window.window.littleEndian) { record.replaceSubrange(0x3c..<0x40, with: $0) }
+        return withUnsafeBytes(of: &process) { postRecord($0.baseAddress!, record) } == 0
+    }
+}
+
 struct LiveFocus: FocusSystem {
     func hasFocus(_ pid: Int32) -> Bool { LiveDesktop.focusedPID() == pid && WindowAX.isFrontmost(pid: pid) != false }
     func keyWindow(of pid: Int32) -> UInt32? { LiveDesktop.keyWindow(of: pid) }
@@ -697,14 +820,32 @@ enum WindowTarget {
 
     static var available: Bool { setWindowLocation != nil }
 
-    static func apply(_ event: CGEvent, windowID: CGWindowID, localPoint: CGPoint) {
-        event.setIntegerValueField(windowField, value: Int64(windowID))
-        setWindowLocation?(event, localPoint)
+    /// Posts `event` to `window`'s app alone, addressed to that window at `point` (global).
+    static func post(_ event: CGEvent, _ window: TargetApp, at point: CGPoint) {
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window.window))
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window.window))
+        event.setIntegerValueField(windowField, value: Int64(window.window))
+        setWindowLocation?(event, CGPoint(x: point.x - window.bounds.minX, y: point.y - window.bounds.minY))
+        event.setIntegerValueField(.eventSourceUserData, value: stardiveEventTag)
+        event.postToPid(window.pid)
     }
 }
 
 /// Lets go of any mouse button or modifier that synthetic events left down. Physically held keys are left alone.
 enum InputReset {
+    /// Ends any wake a killed session left behind (`WindowWaker`'s own timer died with it): an app that says it is the active
+    /// one while the user is in another. The one macOS calls active is the user's, even while a panel over it (Spotlight) has the user's keyboard.
+    static func endWakes() {
+        Task.detached {
+            let theirs = LiveDesktop.focusedPID()
+            for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && !app.isActive && app.processIdentifier != theirs {
+                let pid = app.processIdentifier
+                guard WindowAX.isFrontmost(pid: pid) == true, let window = LiveDesktop.keyWindow(of: pid), LiveDesktop.focusedPID() != pid else { continue }
+                _ = EventRecord.deactivated.post(to: TargetApp(pid: pid, bundleID: nil, window: window, bounds: .zero))
+            }
+        }
+    }
+
     static func releaseHeld() {
         let buttons: [MouseButton: (CGMouseButton, CGEventType)] = [
             .left: (.left, .leftMouseUp), .right: (.right, .rightMouseUp), .middle: (.center, .otherMouseUp),
@@ -745,12 +886,19 @@ func privateSource() -> CGEventSource? {
 /// Reading and changing windows through Accessibility.
 enum WindowAX {
     static func window(pid: pid_t, title: String?) -> AXUIElement? {
+        if let title, let match = window(pid: pid, titled: title) { return match }
         let app = AXUIElementCreateApplication(pid)
-        let windows = value(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
-        if let title, !title.isEmpty, let match = windows.first(where: { self.title($0) == title }) { return match }
         if let main = value(app, kAXMainWindowAttribute) { return (main as! AXUIElement) }
-        return windows.first
+        return windows(of: app).first
     }
+
+    /// `pid`'s window with exactly this title, minimized ones too.
+    static func window(pid: pid_t, titled title: String) -> AXUIElement? {
+        guard !title.isEmpty else { return nil }
+        return windows(of: AXUIElementCreateApplication(pid)).first { self.title($0) == title }
+    }
+
+    private static func windows(of app: AXUIElement) -> [AXUIElement] { value(app, kAXWindowsAttribute) as? [AXUIElement] ?? [] }
 
     static func title(_ element: AXUIElement) -> String { value(element, kAXTitleAttribute) as? String ?? "" }
 
@@ -927,27 +1075,56 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
     private let queue = DispatchQueue(label: "stardive.settle")
     private var capture: SCStream?
     private var display: UInt32?
-    private var primed = false
+    /// The last frame, to compare the next one with; nil until a stream's first frame.
+    private var last: [UInt8]?
+    /// When the stream delivered its first frame.
+    private var primedAt: Date?
     private var uses = 0
-    private var points = CGSize(width: 1, height: 1)
-    private var scale = 2.0
     private var history = AnimationHistory()
     private var settler: Settler?
     /// A background input being checked for an effect; its frames stay out of the animation history.
     private var probing: BackgroundProbe?
     private var started = Date()
-    /// The last dirty rects seen as delivered (for settle-bench to report their units); geometry only.
-    private var sampleRects: [CGRect] = []
     private var lastError: String?
     /// Why the change stream couldn't start, if it couldn't.
     var failure: String? { lock.withLock { lastError } }
-    var observedRects: [CGRect] { lock.withLock { sampleRects } }
 
     init(stardivePID: pid_t?) {
         self.stardivePID = stardivePID
     }
 
-    func settle(display id: UInt32, focus: Set<Int>?, points: CGSize, scale: Double) async -> Settler.Outcome {
+    /// How long a fresh stream watches before an action: enough for three frames of a 10 fps spinner.
+    static let baseline: TimeInterval = 0.3
+
+    /// Before an action on `id`: what moves by itself there is known, and frames from here on are the action's own.
+    func actionWillStart(display id: UInt32) async {
+        guard (try? await watchRetrying(id)) != nil else { return }
+        // Counts as a use: the idle timer mustn't stop the stream under this action, and must once an action fails here.
+        stopWhenIdle()
+        // The last action failed before its settle, so nothing was recorded since: watch afresh.
+        lock.withLock {
+            guard history.isFrozen else { return }
+            history.clear()
+            if last != nil { primedAt = Date() }
+        }
+        if await primed(), let primedAt = lock.withLock({ primedAt }) {
+            let left = Self.baseline - Date().timeIntervalSince(primedAt)
+            if left > 0 { try? await Task.sleep(for: .seconds(left)) }
+        }
+        lock.withLock { history.freeze(at: Date()) }
+    }
+
+    /// Waits for a fresh stream's first frame, which is its baseline and not a change.
+    private func primed() async -> Bool {
+        let deadline = ContinuousClock.now + .milliseconds(300)
+        while lock.withLock({ primedAt == nil }) {
+            guard ContinuousClock.now < deadline, !Task.isCancelled else { return false }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return true
+    }
+
+    func settle(display id: UInt32, focus: Set<Int>?) async -> Settler.Outcome {
         do {
             try await watchRetrying(id)
         } catch {
@@ -958,8 +1135,6 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
         }
         let start = Date()
         lock.withLock {
-            self.points = points
-            self.scale = scale
             let before = history.actionStarted(at: start)
             settler = Settler(before: before, focus: focus)
             started = start
@@ -967,7 +1142,10 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
         while true {
             let outcome = lock.withLock { settler?.outcome(at: Date().timeIntervalSince(start)) ?? .waiting }
             if outcome != .waiting {
-                lock.withLock { settler = nil }
+                lock.withLock {
+                    if let settler { history.settled(settler, outcome, at: Date()) }
+                    settler = nil
+                }
                 stopWhenIdle()
                 return outcome
             }
@@ -976,9 +1154,9 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     /// Runs `action` and says whether it visibly landed in `focus` (near `target`, for a click) within `window`. With no
-    /// change signal (the stream won't start, or delivers no first frame) the action isn't run: `.skipped`. Frames seen
-    /// so far are dropped afterwards, so a late effect of the input is never taken for animation by the settle after it.
-    func probe(display id: UInt32, focus: Set<Int>?, target: Int?, points: CGSize, scale: Double, within window: Duration,
+    /// change signal (the stream won't start, or delivers no first frame) the action isn't run: `.skipped`. Its frames stay
+    /// out of the history, so a late effect of the input is never taken for animation by the settle after it.
+    func probe(display id: UInt32, focus: Set<Int>?, target: Int?, within window: Duration,
                _ action: () async throws -> Void) async throws -> BackgroundOutcome {
         do {
             try await watchRetrying(id)
@@ -986,24 +1164,14 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
             lock.withLock { lastError = "\(error)" }
             return .skipped
         }
-        // A fresh stream's first frame is its baseline, not a change: act only once it has come.
-        let primedBy = ContinuousClock.now + .milliseconds(300)
-        while !lock.withLock({ primed }) {
-            guard ContinuousClock.now < primedBy else { return .skipped }
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        guard await primed() else { return .skipped }
         let start = Date()
         lock.withLock {
-            self.points = points
-            self.scale = scale
             probing = BackgroundProbe(before: history.recent(at: start), focus: focus, target: target)
             started = start
         }
         defer {
-            lock.withLock {
-                probing = nil
-                history.clear()
-            }
+            lock.withLock { probing = nil }
             stopWhenIdle()
         }
         try await action()
@@ -1031,8 +1199,8 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
         guard let target = matching.first else { throw DesktopError("no display \(wanted)") }
         let stardive = content.applications.filter { $0.processID == stardivePID }
         let config = SCStreamConfiguration()
-        config.width = DirtyCells.columns
-        config.height = DirtyCells.rows
+        config.width = DirtyCells.columns * DirtyCells.pixels
+        config.height = DirtyCells.rows * DirtyCells.pixels
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.queueDepth = 3
         config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
@@ -1043,7 +1211,7 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
         lock.withLock {
             capture = stream
             display = wanted
-            primed = false
+            (last, primedAt) = (nil, nil)
             history.clear()
         }
         do {
@@ -1082,22 +1250,28 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
               let attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let raw = attachments.first?[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete
         else { return }
-        let rects = (attachments.first?[.dirtyRects] as? [NSDictionary])?.compactMap { CGRect(dictionaryRepresentation: $0) }
+        guard let image = buffer.imageBuffer else { return }
+        CVPixelBufferLockBaseAddress(image, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(image)
+        let frame = UnsafeRawBufferPointer(start: CVPixelBufferGetBaseAddress(image), count: bytesPerRow * CVPixelBufferGetHeight(image))
         let now = Date()
         lock.withLock {
-            if let rects { sampleRects = Array((sampleRects + rects).suffix(500)) }
-            guard primed else {
-                primed = true
+            // A late frame of a stream already replaced: another display's picture.
+            guard stream === capture else { return }
+            defer { last = Array(frame) }
+            guard let last else {
+                primedAt = now
                 return
             }
-            let cells = rects.map { DirtyCells.cells($0, display: points, scale: scale) }
+            let cells = last.withUnsafeBytes { DirtyCells.changed(from: $0, to: frame, bytesPerRow: bytesPerRow) }
             let t = now.timeIntervalSince(started)
             if probing != nil {
-                if let cells { probing?.frame(cells) } else { probing?.changed() }
+                probing?.frame(cells)
                 return
             }
             guard settler != nil else { return history.record(cells, at: now) }
-            if let cells { settler?.frame(cells, at: t) } else { settler?.changed(at: t) }
+            settler?.frame(cells, at: t)
         }
     }
 }
