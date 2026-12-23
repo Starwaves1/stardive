@@ -72,10 +72,10 @@ final class DrawingOverlay {
         return reply
     }
 
-    /// Claude's pointer fades away: the task finished, stopped or its session closed.
-    func hideCursor() {
+    /// Claude's pointer fades away: at once when the task stopped or its session closed, after a moment when it finished.
+    func hideCursor(finished: Bool = false) {
         AgentPointer.anchor.hidden(at: ProcessInfo.processInfo.systemUptime)
-        cursor.hide()
+        if finished { cursor.hide(after: CursorGlide.farewell) } else { cursor.hide() }
     }
 
     func clear() {

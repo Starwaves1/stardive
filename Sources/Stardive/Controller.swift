@@ -930,7 +930,7 @@ final class Controller: ObservableObject {
             if isError { log("turn failed: \(result.prefix(200))") }
             let result = isError ? conductor.failure(result) : result
             history.stardiveSaid(result, at: Date())
-            drawings.hideCursor()
+            drawings.hideCursor(finished: true)
             logLength(conductor.finished(result, pointer: NSEvent.globalPointer, at: Date()))
             log(isError ? "task finished with an error" : "task finished")
         }

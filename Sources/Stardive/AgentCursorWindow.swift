@@ -2,7 +2,7 @@ import AppKit
 import StardiveCore
 
 /// Claude's own pointer (`CursorGalaxy`) in a small click-through window: it glides to each point Claude acts on, throws
-/// stardust for what it did there, and fades after `CursorGlide.idleFade` quiet. The user's pointer stays the user's. Left out of
+/// stardust for what it did there, and fades when the task ends. The user's pointer stays the user's. Left out of
 /// Claude's screenshots by title, like the reply bubble, and out of the settle stream with the rest of the Stardive app.
 @MainActor
 final class AgentCursorWindow {
@@ -39,8 +39,13 @@ final class AgentCursorWindow {
             RunLoop.main.add(timer, forMode: .common)
             ticker = timer
         }
+        hide(after: CursorGlide.idleFade)
+    }
+
+    /// Hides unless Claude acts again first.
+    func hide(after wait: TimeInterval) {
         idle?.invalidate()
-        idle = Timer.scheduledTimer(withTimeInterval: CursorGlide.idleFade, repeats: false) { [weak self] _ in
+        idle = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.hide() }
         }
     }
@@ -96,7 +101,8 @@ final class AgentCursorView: NSView {
     }
 }
 
-/// `Stardive cursor-tour`: Claude's pointer does one of everything on the main display. With a folder, it writes the same
+/// `Stardive cursor-tour`: Claude's pointer does one of everything in the middle of the main display, or around a
+/// global point given as X,Y. With a folder, it writes the same
 /// tour there as 30 fps PNG frames, over dark above and light below, and shows nothing.
 enum CursorTourCommand {
     private static let steps: [(x: Double, y: Double, action: CursorAction, wait: TimeInterval)] = [
@@ -106,14 +112,16 @@ enum CursorTourCommand {
 
     @MainActor
     static func run(_ args: [String]) {
-        if let dir = args.first { return write(to: URL(fileURLWithPath: dir)) }
+        let spot = args.first?.split(separator: ",").compactMap { Double($0) } ?? []
+        if let dir = args.first, spot.count != 2 { return write(to: URL(fileURLWithPath: dir)) }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let cursor = AgentCursorWindow()
-        let screen = CGDisplayBounds(CGMainDisplayID())
+        let main = CGDisplayBounds(CGMainDisplayID())
+        let center = spot.count == 2 ? CGPoint(x: spot[0], y: spot[1]) : CGPoint(x: main.midX, y: main.midY)
         var delay = 0.2
         for step in steps {
-            let point = CGPoint(x: screen.midX - 320 + step.x, y: screen.midY - 90 + step.y)
+            let point = CGPoint(x: center.x - 320 + step.x, y: center.y - 90 + step.y)
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { MainActor.assumeIsolated { cursor.move(to: point, action: step.action) } }
             delay += step.wait
         }

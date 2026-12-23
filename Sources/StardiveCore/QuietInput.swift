@@ -481,8 +481,10 @@ public enum MenuShortcut {
 /// Claude's pointer gliding between two points: ease-out over `length`. Times are seconds on one clock.
 public struct CursorGlide: Sendable, Equatable {
     public static let duration: TimeInterval = 0.14
-    /// After this long with no new move, the pointer fades away.
-    public static let idleFade: TimeInterval = 4
+    /// The pointer stays for the whole task; this long with no new move means the task forgot it.
+    public static let idleFade: TimeInterval = 60
+    /// After a finished task it stays this long, so its last action is seen.
+    public static let farewell: TimeInterval = 2
 
     public let from: CGPoint
     public let to: CGPoint

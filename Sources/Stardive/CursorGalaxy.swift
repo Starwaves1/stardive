@@ -9,6 +9,7 @@ struct CursorGalaxy {
     static let dust = [cyan, pink, lilac, cream, violet]
     /// How far any effect reaches from the tip.
     static let reach: CGFloat = 78
+    static let arrowScale: CGFloat = 1.4
     static let dragLength: TimeInterval = 0.4
 
     /// With Reduce Motion on, no trail, stardust or twinkling: the arrow glides and a ring marks each action.
@@ -158,7 +159,7 @@ struct CursorGalaxy {
         ctx.saveGState()
         defer { ctx.restoreGState() }
         ctx.translateBy(x: tip.x, y: tip.y)
-        let scale = Self.pop((t - appeared) / 0.28) * squash(t)
+        let scale = Self.arrowScale * Self.pop((t - appeared) / 0.28) * squash(t)
         ctx.scaleBy(x: scale, y: scale)
         ctx.addPath(path)
         ctx.setLineWidth(8)

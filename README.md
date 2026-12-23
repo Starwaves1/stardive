@@ -96,7 +96,7 @@ the hold is dropped and the shortcut goes to your app. With Wispr Flow, your app
 
 Claude has its own pointer, a galaxy-colored arrow that glides to each point it acts on. Clicks burst into stars, a
 right-click brings out a moon, scrolls throw shooting stars, and a drag leaves a constellation. With Reduce Motion on, it
-only glides and shows a ring. Yours stays where it is for
+only glides and shows a ring. It stays up until the task ends. Yours stays where it is for
 most actions, so you can keep working in another window or on another monitor. For each action, Stardive tries the
 least intrusive way first:
 
