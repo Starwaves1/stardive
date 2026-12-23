@@ -172,6 +172,17 @@ public struct ListedWindow: Sendable, Equatable {
         }
         return nil
     }
+
+    /// The window that keys for `window` of `pid`'s app go to, in `windows` front to back: itself, else the next one behind
+    /// it, else (once it is gone) the app's front one. Only a window in `raisable` (those Accessibility lists) can be given
+    /// focus: a sheet isn't, and its window is right behind it; nor is a full-screen window's hidden title strip. With none
+    /// of those, any will do.
+    public static func current(_ window: UInt32, of pid: Int32, raisable: Set<UInt32>, in windows: [ListedWindow]) -> ListedWindow? {
+        let own = windows.filter { $0.pid == pid && $0.layer == 0 && $0.bounds.width > 1 && $0.bounds.height > 1 }
+        let usable = own.filter { raisable.contains($0.number) }
+        if usable.isEmpty { return own.first { $0.number == window } ?? own.first }
+        return own.drop { $0.number != window }.first { raisable.contains($0.number) } ?? usable.first
+    }
 }
 
 /// The window Claude works in: where its keys go, which display it looks at by default, and the only part of that
