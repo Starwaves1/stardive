@@ -106,9 +106,16 @@ least intrusive way first:
 3. For what that can't do, it borrows your pointer or keyboard focus for a moment, then gives it back. It first waits up to
 	10 seconds for a short gap in your typing and mouse use. If there is none, it sends nothing and Claude tries again later.
 
-These still borrow: drags, scrolling in iPhone Mirroring, file pickers, and working in another window of the app you are
-using. Right-clicks and shortcuts that open a window or tab also wait for a gap, because a menu or a new window can take
-your keyboard.
+When Claude works in another window of the app you are using, it takes short turns. Your keys wait, usually for less than a
+quarter of a second, while Claude's window gets its click or a few letters. Then your window is active again and your keys
+go on to it, in order. If the app hangs in the middle of a turn, your keys are let go after 0.6 seconds and one can land in
+Claude's window.
+
+When Claude opens a menu, or an app comes forward, what you type still goes to your app. A shortcut, Esc or click of yours
+closes Claude's menu first.
+
+These still borrow: drags, scrolling in iPhone Mirroring, file pickers, clicks inside open menus, and, in the app you are
+using, right-clicks, new windows and tabs, and the browser's address bar.
 
 A background click or scroll that shows no change on screen is not repeated, because it may have landed. Claude is told to
 check, and can ask for a borrowed one.

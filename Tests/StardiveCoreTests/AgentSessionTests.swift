@@ -87,6 +87,32 @@ struct AgentSessionTests {
         #expect(s.state == .stopped)
     }
 
+    /// Stardive's own process under claude may have the user's keyboard in Claude's window: it gets to leave, everything else dies at once.
+    /// One that won't leave is killed too.
+    @Test(arguments: [true, false]) func stopLetsStardivesOwnProcessLeave(_ leaves: Bool) async throws {
+        let rec = Recorder()
+        let dir = FileManager.default.temporaryDirectory.appending(path: "stardive-own-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let trap = leaves ? "sleep 0.2; touch '\(dir.path)/left'; exit" : ""
+        let own = "echo $$ > '\(dir.path)/own'; trap \"\(trap)\" TERM; while true; do sleep 0.02; done"
+        try own.write(to: dir.appending(path: "own.sh"), atomically: true, encoding: .utf8)
+        let s = AgentSession(
+            command: .init(executable: "/bin/bash", arguments: ["-c", "/bin/zsh '\(dir.path)/own.sh' & sleep 300 & echo $! > '\(dir.path)/other'; wait"],
+                           environment: ["PATH": "/usr/bin:/bin"], workingDirectory: dir.path),
+            onEvent: rec.add, onExit: rec.exited, ownExecutable: "/bin/zsh")
+        try s.start()
+        func pid(_ name: String) -> pid_t? {
+            (try? String(contentsOf: dir.appending(path: name), encoding: .utf8)).flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        }
+        #expect(await eventually { pid("own") != nil && pid("other") != nil })
+        try await Task.sleep(for: .milliseconds(100))
+        let (ownPID, other) = (try #require(pid("own")), try #require(pid("other")))
+        s.stop()
+        #expect(await eventually(.milliseconds(150)) { kill(other, 0) != 0 })
+        #expect(await eventually { kill(ownPID, 0) != 0 })
+        #expect(FileManager.default.fileExists(atPath: dir.appending(path: "left").path) == leaves)
+    }
+
     /// claude takes a second or more to start reading stdin, and the first message carries a screen frame far larger
     /// than a pipe holds (64 KB). It waits for room instead of failing as "not running".
     @Test func aMessageLargerThanThePipeWaitsForClaudeToRead() async throws {

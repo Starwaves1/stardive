@@ -139,7 +139,7 @@ struct QuietInputTests {
     }
 
     @Test(arguments: [("app.zen-browser.zen", true, true), ("org.mozilla.firefox", true, true), ("com.apple.Safari", false, true),
-                      ("com.google.Chrome.canary", false, true), ("com.apple.TextEdit", false, false), ("app.zen", false, false)])
+                      ("com.google.Chrome.canary", false, true), ("com.ardia.browser", false, true), ("com.apple.TextEdit", false, false), ("app.zen", false, false)])
     func browsersAreKnownByBundleID(_ id: String, _ gecko: Bool, _ browser: Bool) {
         let app = TargetApp(pid: 1, bundleID: id, window: 1, bounds: .zero)
         #expect(app.isGecko == gecko)
@@ -1024,19 +1024,113 @@ struct TargetWindowTests {
         #expect(await actions(after: n) == [.backgroundType("hi\n", pid: 41)])
     }
 
-    /// the user works in another window of the app Claude's window belongs to (Chrome on both displays): keys go to
-    /// Claude's window by lending it focus, never into the user's.
-    @Test func sameAppInAnotherWindowLendsClaudesWindowFocus() async throws {
+    /// the user works in another window of the app Claude's window belongs to (Chrome on both displays).
+    func besideHim() async -> Int {
         let n = await clickIntoSafari()
         await desktop.focus(41)
         await desktop.set(keyWindow: 8, of: 41)
+        return n
+    }
+
+    @Test func besideHimInTheSameAppEveryInputTakesATurn() async throws {
+        let n = await besideHim()
         await desktop.set(menu: [try KeyCombo.parse("cmd+a")])
-        _ = await tools.call("type", ["text": "hi"])
-        _ = await tools.call("key", ["combo": "down"])
-        _ = await tools.call("key", ["combo": "cmd+a"])
+        #expect(text(await tools.call("type", ["text": "hello world\nhi"])).hasPrefix("typed 14 characters (bg, between the user's keys)"))
+        for combo in ["down", "cmd+a"] { #expect(text(await tools.call("key", ["combo": .string(combo)])).contains("(bg, between the user's keys)")) }
+        #expect(text(await tools.call("click", ["x": 100, "y": 100, "display": 2])).contains("(bg, between the user's keys)"))
+        let taken = await actions(after: n)
+        #expect(taken.prefix(3) == [
+            .turn([.text("hello wo"), .text("rld"), .key(KeyCombo(keyCode: 36)), .text("hi")], window: 7),
+            .turn([.key(try KeyCombo.parse("down"))], window: 7), .turn([.key(try KeyCombo.parse("cmd+a"))], window: 7),
+        ])
+        guard case .turn(let click, 7)? = taken.last, case .click(_, .left, 1)? = click.first else { Issue.record("no click in a turn"); return }
+        #expect(await desktop.loans.isEmpty)
+        #expect(quiet.target == safariTarget)
+    }
+
+    @Test func typingGoesOnInTheNextTurnWhenHeTypes() async {
+        let n = await besideHim()
+        await desktop.set(turns: [Turn(given: 1, end: .interrupted), Turn(given: 1, end: .interrupted)])
+        #expect(text(await tools.call("type", ["text": "one two three four"])).hasPrefix("typed 18 characters (bg, between the user's keys)"))
         #expect(await actions(after: n) == [
-            .lendType("hi", pid: 41, window: 7), .lendFocus(try KeyCombo.parse("down"), pid: 41, window: 7),
-            .lendFocus(try KeyCombo.parse("cmd+a"), pid: 41, window: 7),
+            .turn([.text("one two ")], window: 7), .turn([.text("three fo")], window: 7), .turn([.text("ur")], window: 7),
+        ])
+    }
+
+    /// Nothing is typed twice: the loan gets only what no turn gave.
+    @Test(arguments: [(0, "one two three"), (1, "three")]) func whatATurnCouldntConfirmGoesOnALoan(_ given: Int, _ rest: String) async {
+        let n = await besideHim()
+        await desktop.set(turns: [Turn(given: given, end: .refused)])
+        #expect(text(await tools.call("type", ["text": "one two three"])).hasPrefix("typed 13 characters (restore)"))
+        let lent = await actions(after: n).compactMap { if case .lendType(let text, 41, 7) = $0 { text } else { nil } }
+        #expect(lent.joined() == rest)
+    }
+
+    @Test func aLoanRefusedAfterATurnSaysHowMuchIsTyped() async {
+        _ = await besideHim()
+        await desktop.set(turns: [Turn(given: 1, end: .refused)])
+        await desktop.allow(loans: 0)
+        #expect(text(await tools.call("type", ["text": "one two three"])).contains("Typed 8 characters, then lost focus"))
+    }
+
+    @Test func typingATurnNeverSawStopsAndTheAppGetsLoansFromThenOn() async {
+        let n = await besideHim()
+        await desktop.set(turns: [Turn(given: 1, end: .ignored)])
+        #expect(text(await tools.call("type", ["text": "one two three"])).contains("typed up to 8 of 13 characters (bg, unverified"))
+        _ = await tools.call("type", ["text": "hi"])
+        #expect(await actions(after: n) == [.turn([.text("one two ")], window: 7), .lendType("hi", pid: 41, window: 7)])
+    }
+
+    /// What opens a menu or another window would take the user's keyboard after the turn.
+    @Test func menusNewWindowsAndForegroundInputTakeNoTurn() async {
+        let n = await besideHim()
+        _ = await tools.call("click", ["x": 100, "y": 100, "display": 2, "button": "right"])
+        _ = await tools.call("key", ["combo": "cmd+n"])
+        _ = await tools.call("key", ["combo": "down", "foreground": .bool(true)])
+        _ = await tools.call("type", ["text": "hi", "foreground": .bool(true)])
+        #expect(await !actions(after: n).contains { if case .turn = $0 { true } else { false } })
+        #expect(await desktop.loans.count == 3)
+    }
+
+    @Test func aRefusedKeyOrClickGoesTheOldWayOnce() async throws {
+        let n = await besideHim()
+        let refused = Turn(given: 0, end: .refused)
+        await desktop.set(turns: [refused, refused])
+        #expect(text(await tools.call("key", ["combo": "down"])).contains("(restore)"))
+        #expect(text(await tools.call("click", ["x": 100, "y": 100, "display": 2])).contains("(restore)"))
+        #expect(await actions(after: n).filter { if case .turn = $0 { false } else { true } }.count == 2)
+        #expect(await desktop.loans.count == 2)
+        #expect(await desktop.keyWindows[41] == 8)
+    }
+
+    /// The first turn of a Gecko window that never held focus gives nothing: it would take a click as only its activation.
+    /// A return given in a turn never reaches an address bar, so that is worked on loans, any browser's.
+    @Test(arguments: ["cmd+t", "cmd+l"]) func besideHimAnAddressBarTakesNoTurn(_ combo: String) async throws {
+        let n = await besideHim()
+        _ = await tools.call("key", ["combo": .string(combo)])
+        #expect(text(await tools.call("type", ["text": "a.com\n"])).contains("(restore)"))
+        #expect(text(await tools.call("type", ["text": "hi"])).contains("(bg, between the user's keys)"))
+        #expect(await actions(after: n) == [
+            .lendFocus(try KeyCombo.parse(combo), pid: 41, window: 7), .lendFocus(try KeyCombo.parse("cmd+l"), pid: 41, window: 7),
+            .lendType("a.com\n", pid: 41, window: 7), .turn([.text("hi")], window: 7),
+        ])
+    }
+
+    @Test func aGeckoWindowsFirstTurnIsEmptyAndItsAddressBarTakesNone() async throws {
+        let zen = TargetApp(pid: 60, bundleID: "app.zen-browser.zen", window: 31, bounds: safari.bounds)
+        await twoDisplays()
+        await desktop.quiet(app: zen)
+        await desktop.focus(60)
+        await desktop.set(keyWindow: 8, of: 60)
+        _ = await tools.call("click", ["x": 100, "y": 100, "display": 2])
+        let n = await desktop.actions.count
+        #expect(await desktop.actions.first == .turn([], window: 31))
+        #expect(n == 2)
+        let open = try KeyCombo.parse("cmd+l")
+        _ = await tools.call("key", ["combo": "cmd+l"])
+        _ = await tools.call("type", ["text": "a.com\n"])
+        #expect(await actions(after: n) == [
+            .lendFocus(open, pid: 60, window: 31), .lendFocus(open, pid: 60, window: 31), .lendType("a.com\n", pid: 60, window: 31),
         ])
     }
 
@@ -1101,7 +1195,7 @@ struct TargetWindowTests {
         #expect(quiet.target == newTarget)
         let n = await desktop.actions.count
         _ = await tools.call("type", ["text": "hi"])
-        #expect(await actions(after: n) == [.lendType("hi", pid: 41, window: 12)])
+        #expect(await actions(after: n) == [.turn([.text("hi")], window: 12)])
     }
 
     /// Focus names a window the window list doesn't show yet: `refresh` answers with the old one, which stays the target.

@@ -11,6 +11,7 @@ actor RecordingDesktop: Desktop {
         case backgroundType(String, pid: Int32), backgroundKey(KeyCombo, pid: Int32)
         case menuShortcut(KeyCombo, pid: Int32), lendFocus(KeyCombo, pid: Int32, window: UInt32? = nil)
         case lendType(String, pid: Int32, window: UInt32? = nil)
+        case turn([TurnInput], window: UInt32)
     }
     var actions: [Action] = []
     var screens = [DisplayInfo(id: 1, name: "Built-in Retina Display", frame: CGRect(x: 0, y: 0, width: 1440, height: 900), isMain: true)]
@@ -208,6 +209,17 @@ actor RecordingDesktop: Desktop {
         let shows = typingShows ?? (dropsPostedTyping.contains(window.pid) ? .unchanged : .changed)
         if shows != .skipped { _ = await backgroundType(text, to: window.pid) }
         return shows
+    }
+
+    /// How the next turns go: each takes at most `given` inputs, then ends so. Without one, every input is given. The action
+    /// records what was given.
+    var turns: [Turn] = []
+    func set(turns: [Turn]) { self.turns = turns }
+    func takeTurn(in window: TargetApp, _ inputs: [TurnInput], between: @escaping @Sendable (Int) async throws -> Void) async throws -> Turn {
+        let turn = turns.isEmpty ? Turn(given: inputs.count, end: .done) : turns.removeFirst()
+        for given in 0..<turn.given where given > 0 { try await between(given) }
+        actions.append(.turn(Array(inputs.prefix(turn.given)), window: window.window))
+        return turn
     }
 
     /// The loan running now, and the app that had focus at the start and end of each.

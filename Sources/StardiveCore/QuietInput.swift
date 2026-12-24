@@ -15,6 +15,8 @@ public enum InputRoute: String, Sendable, Equatable {
     case unverifiedScroll = "bg, nothing moved — it may already be at the end; if not, retry with foreground: true"
     /// Typing posted to the app's process alone that neither its field nor its window showed.
     case unverifiedTyping = "bg, unverified — no visible change; check the screenshot and retry with foreground: true if nothing appeared"
+    /// Given to another window of the app the user is in while the user's own keys waited (`KeyTurn`).
+    case turn = "bg, between the user's keys"
     /// The user's pointer (or focus) borrowed for the input and put back.
     case restore
 }
@@ -28,12 +30,14 @@ public enum InputRoute: String, Sendable, Equatable {
 ///
 /// Before clicks and keys the window is woken (`Desktop.wake`): it acts as the active app's key window while the user's keyboard
 /// stays where it is. Awake, every app tried takes posted clicks, typing and shortcuts. The rest is for one that won't
-/// wake, or whose other window the user is in himself: Gecko browsers then drop every posted click, so theirs skip the post.
+/// wake: Gecko browsers then drop every posted click, so theirs skip the post.
+///
+/// When the user is in another window of the same app, Claude's takes turns with the user's (`KeyTurn`) for left and middle clicks, typing
+/// and keys. What opens a menu, an address bar or another window there, and whatever a turn couldn't be confirmed for, borrows as below.
 ///
 /// Keys and typing go to the target window's app alone while it isn't the frontmost app; a ⌘-shortcut there presses its
 /// menu item instead. Asleep, the target window borrows focus for the moment of the input when its app drops posted events,
-/// has no menu item for the shortcut, or has another window focused (the user's, when it is the same app as the user's), and for a field
-/// a shortcut just opened there (`OpenedField`).
+/// has no menu item for the shortcut, or has another window focused, and for a field a shortcut just opened there (`OpenedField`).
 ///
 /// `foreground` skips every quiet route and borrows: Claude's way out when quiet input didn't take effect.
 public final class QuietInput: @unchecked Sendable {
@@ -112,9 +116,11 @@ public final class QuietInput: @unchecked Sendable {
         case background(TargetWindow)
         /// The target's app isn't frontmost, but its window is awake: posted to that app alone, and it takes everything.
         case awake(TargetWindow)
-        /// Another window of the target's app has its focus (the user's own, when the app is frontmost): only lending the
-        /// target window focus for the moment of the input reaches it.
+        /// Another window of the target's app has its focus: only lending the target window focus for the moment of the
+        /// input reaches it.
         case otherWindow(TargetWindow)
+        /// The user is in another window of the target's app: the two windows take turns.
+        case besideHim(TargetWindow)
     }
 
     func keyAim(_ desktop: any Desktop) async -> KeyAim {
@@ -123,7 +129,7 @@ public final class QuietInput: @unchecked Sendable {
         if !inFront, await desktop.wake(target.app) { return .awake(target) }
         let focused = await desktop.focusedWindow(of: target.pid)
         let elsewhere = focused.map { $0 != target.windowID } ?? false
-        if elsewhere { return .otherWindow(target) }
+        if elsewhere { return inFront ? .besideHim(target) : .otherWindow(target) }
         return inFront ? .front : .background(target)
     }
 
@@ -138,6 +144,15 @@ public final class QuietInput: @unchecked Sendable {
         if let app { await aim(at: app, desktop) }
         if !foreground {
             if button == .left, count == 1, await desktop.press(at: point) { return .ax }
+        }
+        // A right-click's menu would hold up the whole app, the user's window too.
+        if app != nil, button != .right, case .besideHim(let target) = await keyAim(desktop) {
+            if !foreground, try await takeTurn(desktop, in: target, [.click(point, button, count: count)]).given == 1 { return .turn }
+            // Posted, it would take the keyboard from the user's window for good.
+            try await lend(desktop, to: target) { try await desktop.click(at: point, button: button, count: count) }
+            return .restore
+        }
+        if !foreground {
             if let app, await takesPostedClicks(app, button, desktop) {
                 switch try await desktop.backgroundClick(at: point, button: button, count: count, in: app, display: display, probe: Self.probe) {
                 case .changed: return .background
@@ -157,6 +172,19 @@ public final class QuietInput: @unchecked Sendable {
     private func takesPostedClicks(_ app: TargetApp, _ button: MouseButton, _ desktop: any Desktop) async -> Bool {
         if await desktop.wake(app) { return true }
         return button == .left && !app.isGecko
+    }
+
+    /// Gives `target` a turn. A Gecko window that hasn't held focus yet would take the first click as only that, so it is
+    /// given an empty turn first.
+    private func takeTurn(_ desktop: any Desktop, in target: TargetWindow, _ inputs: [TurnInput],
+                          between: @escaping @Sendable (Int) async throws -> Void = { _ in }) async throws -> Turn {
+        if target.app.isGecko, !lock.withLock({ heldFocus.contains(target.windowID) }) {
+            let first = try await desktop.takeTurn(in: target.app, [], between: { _ in })
+            guard first.end == .done else { return first }
+        }
+        let turn = try await desktop.takeTurn(in: target.app, inputs, between: between)
+        if turn.given > 0 { lock.withLock { _ = heldFocus.insert(target.windowID) } }
+        return turn
     }
 
     /// Lends `target` focus for `body`. A Gecko window's first activation ends with the page taking focus from whatever
@@ -205,7 +233,7 @@ public final class QuietInput: @unchecked Sendable {
     /// then on. Nothing is ever typed twice, since Accessibility and the screen can both miss text that did land.
     /// Text for a field a shortcut just opened gets a loan too.
     func type(_ desktop: any Desktop, _ text: String, aim: KeyAim, foreground: Bool = false,
-              between: @Sendable (Int) async throws -> Void, log: (String) -> Void) async throws -> Typed {
+              between: @escaping @Sendable (Int) async throws -> Void, log: (String) -> Void) async throws -> Typed {
         let field = openedField(in: target?.pid)
         if aim == .front { leaveAddressBar() }
         let typed = try await type(desktop, text, into: field, aim: aim, foreground: foreground, between: between, log: log)
@@ -219,7 +247,7 @@ public final class QuietInput: @unchecked Sendable {
     }
 
     private func type(_ desktop: any Desktop, _ text: String, into field: OpenedField?, aim: KeyAim, foreground: Bool,
-                      between: @Sendable (Int) async throws -> Void, log: (String) -> Void) async throws -> Typed {
+                      between: @escaping @Sendable (Int) async throws -> Void, log: (String) -> Void) async throws -> Typed {
         let chunks = Self.chunks(text)
         switch aim {
         case .front:
@@ -239,7 +267,9 @@ public final class QuietInput: @unchecked Sendable {
             try await between(text.count - 1)
             _ = try await desktop.backgroundType("\n", to: target.pid)
             return Typed(route: .restore, count: text.count)
-        case .background(let target), .awake(let target), .otherWindow(let target):
+        case .besideHim(let target) where !foreground && field == nil && !dropsPostedKeys(target):
+            return try await typeInTurns(desktop, text, to: target, between: between, log: log)
+        case .background(let target), .awake(let target), .otherWindow(let target), .besideHim(let target):
             try await typeOnLoan(desktop, chunks, into: field, to: target, between: between)
             return Typed(route: .restore, count: text.count)
         }
@@ -256,6 +286,54 @@ public final class QuietInput: @unchecked Sendable {
         return stride(from: 0, to: characters.count, by: typeChunk).map {
             String(characters[$0..<min($0 + typeChunk, characters.count)])
         }
+    }
+
+    /// `text` as a turn gives it, each input with the characters typed once it is given. A return stands alone: what it does to
+    /// the field says nothing about the characters around it.
+    static func turnInputs(_ text: String) -> [(input: TurnInput, typed: Int)] {
+        var inputs: [(input: TurnInput, typed: Int)] = [], chunk = ""
+        func flush(_ typed: Int) {
+            if !chunk.isEmpty { inputs.append((.text(chunk), typed)) }
+            chunk = ""
+        }
+        for (i, character) in text.enumerated() {
+            if character.isNewline {
+                flush(i)
+                inputs.append((.key(KeyCombo(keyCode: KeyCombo.keyCodes["return"]!)), i + 1))
+            } else {
+                chunk.append(character)
+                if chunk.count == KeyTurn.chunk { flush(i + 1) }
+            }
+        }
+        flush(text.count)
+        return inputs
+    }
+
+    /// Types `text` in as many turns as it takes beside the user's own typing. What a turn couldn't be confirmed for goes on a loan. An
+    /// app that shows no sign of the typing gets no more of it, as in `typeInBackground`.
+    private func typeInTurns(_ desktop: any Desktop, _ text: String, to target: TargetWindow,
+                             between: @escaping @Sendable (Int) async throws -> Void, log: (String) -> Void) async throws -> Typed {
+        let inputs = Self.turnInputs(text)
+        var next = 0, typed = 0
+        while next < inputs.count {
+            if typed > 0 { try await between(typed) }
+            let first = next
+            let turn = try await takeTurn(desktop, in: target, inputs[first...].map(\.input)) { try await between(inputs[first + $0 - 1].typed) }
+            next += turn.given
+            typed = next == 0 ? 0 : inputs[next - 1].typed
+            switch turn.end {
+            case .done, .interrupted: continue
+            case .ignored:
+                lock.withLock { _ = ignoresKeys.insert(target.app.key) }
+                log("\(target.app.key) showed no change after typing in a turn; lending it focus for keys this session")
+                return Typed(route: .unverifiedTyping, count: typed)
+            case .refused where next < inputs.count:
+                try await typeOnLoan(desktop, Self.chunks(String(text.dropFirst(typed))), after: typed, into: nil, to: target, between: between)
+                return Typed(route: .restore, count: text.count)
+            case .refused: continue
+            }
+        }
+        return Typed(route: .turn, count: text.count)
     }
 
     private func typeInBackground(_ desktop: any Desktop, _ chunks: [String], to target: TargetWindow,
@@ -300,8 +378,8 @@ public final class QuietInput: @unchecked Sendable {
 
     /// One focus loan for all of `chunks`. If the user takes focus back midway, the rest waits for another loan: typing on would
     /// go into the user's window. When that loan fails, the error says how much is already there, so it isn't typed again.
-    /// The first loan gets `field` ready before anything is typed.
-    private func typeOnLoan(_ desktop: any Desktop, _ chunks: [String], into field: OpenedField?, to target: TargetWindow,
+    /// The first loan gets `field` ready before anything is typed. `done` characters came before `chunks`.
+    private func typeOnLoan(_ desktop: any Desktop, _ chunks: [String], after done: Int = 0, into field: OpenedField?, to target: TargetWindow,
                             between: @Sendable (Int) async throws -> Void) async throws {
         var next = 0
         while next < chunks.count {
@@ -310,7 +388,7 @@ public final class QuietInput: @unchecked Sendable {
                 try await lend(desktop, to: target) {
                     if first == 0, let field { try await self.ready(desktop, field, in: target) }
                     for i in first..<chunks.count {
-                        if i > 0 { try await between(i * Self.typeChunk) }
+                        if done + i > 0 { try await between(done + i * Self.typeChunk) }
                         if i > first, await !Self.hasFocus(target, desktop) { throw FocusLoan.Lost(done: i) }
                         try await desktop.type(chunks[i])
                     }
@@ -318,8 +396,8 @@ public final class QuietInput: @unchecked Sendable {
                 return
             } catch let lost as FocusLoan.Lost {
                 next = lost.done
-            } catch let error as DesktopError where next > 0 {
-                throw DesktopError("Typed \(next * Self.typeChunk) characters, then lost focus. \(error)")
+            } catch let error as DesktopError where done + next > 0 {
+                throw DesktopError("Typed \(done + next * Self.typeChunk) characters, then lost focus. \(error)")
             }
         }
     }
@@ -357,13 +435,16 @@ public final class QuietInput: @unchecked Sendable {
             return nil
         }
         let known = Set([worked.windowID, await desktop.focusedWindow(of: worked.pid)].compactMap { $0 })
-        let opening = OpenedField(combo, in: worked.app)
+        var opening = OpenedField(combo, in: worked.app)
+        // Beside the user, a return given in a turn never reaches an address bar: the typing after ⌘T needs a loan too.
+        if case .besideHim = aim, worked.app.isBrowser, combo.opensAddressBar { opening = .addressBar }
         // A browser's ⌘T opens a tab in the same window: nothing to wait for.
         let changesWindow = combo.changesWindow && !(worked.app.isBrowser && combo.opensAddressBar)
         let wait: Duration = opening == .goToFolder ? Self.sheetWait : changesWindow ? Self.windowWait : .zero
         let follow: @Sendable () async -> Void = { await self.follow(desktop, from: worked, known: known, within: wait) }
         let route = try await press(desktop, combo, aim: aim, foreground: foreground, follow: follow)
-        if route != .restore { await follow() }
+        // After a turn the focused window is the user's.
+        if route != .restore, route != .turn { await follow() }
         lock.withLock {
             if let opening {
                 opened = (opening, worked.pid)
@@ -406,6 +487,12 @@ public final class QuietInput: @unchecked Sendable {
             return nil
         case .otherWindow(let other):
             target = other
+        case .besideHim(let other):
+            target = other
+            // A new window would take the keyboard after the turn, from the user's; an address bar drops the return that ends a turn.
+            let opensSomething = combo.changesWindow || target.app.isBrowser && combo.opensAddressBar || OpenedField(combo, in: target.app) != nil
+            if !foreground, !opensSomething, openedField(in: target.pid) == nil, !dropsPostedKeys(target),
+               try await takeTurn(desktop, in: target, [.key(combo)]).given == 1 { return .turn }
         case .awake(let other):
             target = other
             if foreground { break }
@@ -452,6 +539,8 @@ public enum AXPress {
         "AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXMenuBarItem", "AXPopUpButton",
         "AXDisclosureTriangle", "AXTab", "AXIncrementor", "AXLink",
     ]
+    /// Pressing one of these opens a list or menu, which takes the keyboard.
+    public static let listOpeners: Set<String> = ["AXPopUpButton", "AXMenuBarItem"]
     /// A label or image inside a control or link: its parent is what gets pressed.
     public static let labels: Set<String> = ["AXStaticText", "AXImage"]
 

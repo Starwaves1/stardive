@@ -96,6 +96,9 @@ public protocol Desktop: Sendable {
     /// the app the user was in, and to the user's own window when the user was in another window of the same app. When `body` throws
     /// `FocusLoan.Lost` the user has already moved on, and focus stays where the user put it.
     func lendFocus(to pid: Int32, window: UInt32?, _ body: @Sendable () async throws -> Void) async throws
+    /// Gives `window`, another window of the app the user is in, `inputs` while the user's own keys wait (`KeyTurn.take`), then the user's window
+    /// has the keyboard again.
+    func takeTurn(in window: TargetApp, _ inputs: [TurnInput], between: @escaping @Sendable (Int) async throws -> Void) async throws -> Turn
 }
 
 /// Desktops without quiet routes (fixtures) always borrow the pointer.
@@ -122,6 +125,9 @@ extension Desktop {
     public func backgroundKey(_ combo: KeyCombo, to pid: Int32) async throws -> Bool { false }
     public func pressMenuShortcut(_ combo: KeyCombo, in pid: Int32) async -> Bool { false }
     public func lendFocus(to pid: Int32, window: UInt32?, _ body: @Sendable () async throws -> Void) async throws { try await body() }
+    public func takeTurn(in window: TargetApp, _ inputs: [TurnInput], between: @escaping @Sendable (Int) async throws -> Void) async throws -> Turn {
+        Turn(given: 0, end: .refused)
+    }
 }
 
 /// The app owning the window under a point, and that window (global top-left points).
@@ -145,7 +151,7 @@ public struct TargetApp: Sendable, Equatable {
     public var isPhoneMirror: Bool { bundleID == "com.apple.ScreenContinuity" }
 
     public var isBrowser: Bool {
-        isGecko || hasID(in: ["com.apple.Safari", "com.google.Chrome", "org.chromium.", "company.thebrowser.", "com.brave.",
+        isGecko || hasID(in: ["com.ardia.browser", "com.apple.Safari", "com.google.Chrome", "org.chromium.", "company.thebrowser.", "com.brave.",
                               "com.microsoft.edgemac", "com.vivaldi.", "com.operasoftware.", "com.kagi.", "ai.perplexity.comet"])
     }
 
