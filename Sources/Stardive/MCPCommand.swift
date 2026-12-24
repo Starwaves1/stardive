@@ -9,6 +9,7 @@ enum MCPCommand {
         let owner = value(args, "--owner").flatMap { pid_t($0) }
         let log: @Sendable (String) -> Void = { StardiveLog.shared.write("mcp", $0) }
 
+        leaveWhenTerminated()
         exitWhenGone(getppid())
         if let owner { exitWhenGone(owner) }
         log("start fake=\(fake != nil) parent=\(getppid()) owner=\(owner.map(String.init) ?? "-") responsible=\(responsibleProcess())")
@@ -44,9 +45,26 @@ enum MCPCommand {
     private static func exitWhenGone(_ pid: pid_t) {
         guard pid > 1, kill(pid, 0) == 0 else { exit(0) }
         let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global())
-        source.setEventHandler { exit(0) }
+        source.setEventHandler { leave() }
         source.resume()
         watchers.append(source)
+    }
+
+    nonisolated(unsafe) private static var termination: DispatchSourceSignal?
+
+    /// Stop asks with SIGTERM and kills what is left 2 s later (`AgentSession.stop`).
+    static func leaveWhenTerminated() {
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .userInteractive))
+        source.setEventHandler { leave() }
+        source.resume()
+        termination = source
+    }
+
+    /// Ends this process at once, or right after the turn in flight. An app that hangs can't keep it: nobody may be left to kill it.
+    private static func leave() {
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 1.9) { exit(0) }
+        LiveDesktop.turns.leave()
     }
 
     /// The process TCC charges for this one's screen and input access, as "pid path".

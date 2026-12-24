@@ -47,17 +47,21 @@ public final class AgentSession: @unchecked Sendable {
     private var _stderrTail = Data()
     private var broken = false
     private let sendTimeout: Duration
+    /// Stardive itself: its processes under claude are asked to leave instead of killed outright.
+    private let ownExecutable: String?
 
     public init(
         command: Command,
         onEvent: @escaping @Sendable (AgentEvent) -> Void,
         onExit: @escaping @Sendable (State) -> Void = { _ in },
-        sendTimeout: Duration = AgentSession.sendTimeout
+        sendTimeout: Duration = AgentSession.sendTimeout,
+        ownExecutable: String? = Bundle.main.executablePath
     ) {
         self.command = command
         self.onEvent = onEvent
         self.onExit = onExit
         self.sendTimeout = sendTimeout
+        self.ownExecutable = ownExecutable
     }
 
     public var state: State { lock.withLock { _state } }
@@ -109,16 +113,30 @@ public final class AgentSession: @unchecked Sendable {
         }
     }
 
-    /// Kills the whole process group at once. Safe to call repeatedly.
+    /// How long Stardive's own processes under claude get to leave: one of them may have the user's keyboard in Claude's window right now, and
+    /// on a slow Mac takes a second to give it back. It does nothing else meanwhile. (With 0.5 s, 1 stop in 14 left it there.)
+    public static let leaveWait: DispatchTimeInterval = .seconds(2)
+
+    /// Kills claude and everything it runs at once, except Stardive's own processes: they are asked to leave, which they do right
+    /// away or after the turn in flight, and are killed `leaveWait` later. Safe to call repeatedly.
     public func stop() {
         lock.withLock {
             guard _state == .running else { return }
             _state = .stopped
-            let tree = ProcessTree.descendants(of: _pid)
-            kill(-_pid, SIGKILL)
+            let tree = Set(ProcessTree.descendants(of: _pid) + ProcessTree.group(_pid)).subtracting([_pid])
+            let own = tree.filter { pid in ownExecutable.map { ProcessTree.isRunning($0, pid) } ?? false }
+            for pid in own { kill(pid, SIGTERM) }
             kill(_pid, SIGKILL)
-            for child in tree { kill(child, SIGKILL) }
+            // Twice: one of them may have started another in between.
+            for pid in tree.subtracting(own) { kill(pid, SIGKILL) }
+            for pid in Set(ProcessTree.group(_pid)).subtracting(own) { kill(pid, SIGKILL) }
             closeStdin()
+            guard !own.isEmpty else { return }
+            let started = own.map { ($0, ProcessTree.started($0)) }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + Self.leaveWait) {
+                // The same process still, not a later one by its number.
+                for (pid, start) in started where start != nil && ProcessTree.started(pid) == start { kill(pid, SIGKILL) }
+            }
         }
     }
 
@@ -239,6 +257,18 @@ public enum ProcessTree {
         let want = URL(fileURLWithPath: executable).resolvingSymlinksInPath().path
         return candidates.filter { URL(fileURLWithPath: $0.path).resolvingSymlinksInPath().path == want }
             .min { ($0.started, $0.pid) < ($1.started, $1.pid) }?.pid
+    }
+
+    static func isRunning(_ executable: String, _ pid: pid_t) -> Bool {
+        let resolved = { (path: String) in URL(fileURLWithPath: path).resolvingSymlinksInPath().path }
+        return path(of: pid).map { resolved($0) == resolved(executable) } ?? false
+    }
+
+    /// Every process in the group `id`.
+    static func group(_ id: pid_t) -> [pid_t] {
+        var members = [pid_t](repeating: 0, count: 256)
+        let count = proc_listpgrppids(id, &members, Int32(members.count * MemoryLayout<pid_t>.size))
+        return Array(members.prefix(max(0, Int(count)))).filter { $0 > 0 }
     }
 
     static func children(of pid: pid_t) -> [pid_t] {

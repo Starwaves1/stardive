@@ -8,6 +8,7 @@ import Vision
 /// as the MCP server, plus `pixel x y` and `find_text TEXT` for cheap checks in loops. Steps show in Stardive's history.
 enum ActCommand {
     static func run(_ argv: [String]) async -> Never {
+        MCPCommand.leaveWhenTerminated()
         guard let tool = argv.first else { fail("usage: stardive act TOOL [JSON | ARGS…]") }
         let env = ProcessInfo.processInfo.environment
         do {
