@@ -96,19 +96,17 @@ actor RecordingDesktop: Desktop {
         actions.append(loan.map { .lendFocus(combo, pid: $0.pid, window: $0.window) } ?? .key(combo))
         opened(by: combo)
     }
-    /// A shortcut that gives another window its app's focus, `after` a moment; a focus loan puts the user's window back at its end.
+    /// A shortcut that gives another window its app's focus, once that was looked at `afterLooks` times; a focus loan puts the user's window back at its end.
     /// `listed` is what the window list shows for it.
-    var opens: (combo: KeyCombo, window: TargetApp, listed: TargetApp, after: Duration)?
-    func set(opens window: TargetApp, on combo: KeyCombo, after: Duration = .zero, listed: TargetApp? = nil) {
-        opens = (combo, window, listed ?? window, after)
+    var opens: (combo: KeyCombo, window: TargetApp, listed: TargetApp, afterLooks: Int)?
+    private var opening: (window: TargetApp, listed: TargetApp, looksLeft: Int)?
+    func set(opens window: TargetApp, on combo: KeyCombo, afterLooks: Int = 0, listed: TargetApp? = nil) {
+        opens = (combo, window, listed ?? window, afterLooks)
     }
     private func opened(by combo: KeyCombo) {
         guard let opens, opens.combo == combo else { return }
-        guard opens.after > .zero else { return show(opens.window, listed: opens.listed) }
-        Task {
-            try? await Task.sleep(for: opens.after)
-            show(opens.window, listed: opens.listed)
-        }
+        guard opens.afterLooks > 0 else { return show(opens.window, listed: opens.listed) }
+        opening = (opens.window, opens.listed, opens.afterLooks)
     }
     private func show(_ window: TargetApp, listed: TargetApp) {
         live[window.window] = .some(listed)
@@ -163,7 +161,17 @@ actor RecordingDesktop: Desktop {
     /// Each app's key window, by pid; unknown when absent.
     var keyWindows: [Int32: UInt32] = [:]
     func set(keyWindow: UInt32, of pid: Int32) { keyWindows[pid] = keyWindow }
-    func focusedWindow(of pid: Int32) -> UInt32? { keyWindows[pid] }
+    func focusedWindow(of pid: Int32) -> UInt32? {
+        if let next = opening, next.window.pid == pid {
+            if next.looksLeft == 0 {
+                show(next.window, listed: next.listed)
+                opening = nil
+            } else {
+                opening?.looksLeft -= 1
+            }
+        }
+        return keyWindows[pid]
+    }
     /// Each app's focused field, by pid, when Accessibility can read it. Typing lands in it unless its app drops posted
     /// typing.
     var fields: [Int32: String] = [:]

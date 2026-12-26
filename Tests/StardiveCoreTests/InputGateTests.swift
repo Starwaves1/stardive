@@ -38,7 +38,7 @@ struct InputGateTests {
         let (name, args) = Self.windowCalls[which]
         let tools = tools()
         let call = Task { await tools.call(name, args) }
-        try? await Task.sleep(for: .milliseconds(60))
+        #expect(await eventually { await overlay.looks >= 3 })
         #expect(await desktop.changes.isEmpty)
         await overlay.pause(false)
         #expect(await !call.value.isError)
@@ -52,7 +52,7 @@ struct InputGateTests {
         await desktop.onStart { await overlay.pause(true) }
         let tools = tools()
         let call = Task { await tools.call("click", ["x": 10, "y": 10]) }
-        try? await Task.sleep(for: .milliseconds(60))
+        #expect(await eventually { await overlay.looks >= 4 })
         #expect(await desktop.actions.isEmpty)
         await overlay.pause(false)
         #expect(await !call.value.isError)
@@ -109,9 +109,7 @@ struct InputGateTests {
     }
 
     @Test func aHoldBeforeTheFirstChunkWaitsThenTypesItAll() async {
-        await overlay.pause(true)
-        let overlay = overlay
-        Task { try? await Task.sleep(for: .milliseconds(40)); await overlay.pause(false) }
+        await overlay.pause(looks: 3)
         let line = String(repeating: "y", count: 30)
         let out = await tools().call("type", ["text": .string(line)])
         #expect(!out.isError)
@@ -124,11 +122,7 @@ struct InputGateTests {
     /// stops there and says so rather than carrying on as if every character landed.
     @Test func aHoldAfterAChunkStopsAndSaysCharactersMayBeMissing() async {
         let overlay = overlay
-        await desktop.onType { typed in
-            guard typed == 1 else { return }
-            await overlay.pause(true)
-            Task { try? await Task.sleep(for: .milliseconds(40)); await overlay.pause(false) }
-        }
+        await desktop.onType { typed in if typed == 1 { await overlay.pause(looks: 3) } }
         let out = await tools().call("type", ["text": .string(String(repeating: "y", count: 30))])
         #expect(out.isError)
         #expect(text(out) == "Error: Typed up to 12 of 30 characters before the user started talking; some characters in the last chunk may have been dropped, so check the field before continuing.")
@@ -147,11 +141,7 @@ struct InputGateTests {
 
     @Test func aHoldThatTurnsIntoARequestStopsWithTheCount() async {
         let overlay = overlay
-        await desktop.onType { typed in
-            guard typed == 1 else { return }
-            await overlay.pause(true)
-            Task { try? await Task.sleep(for: .milliseconds(30)); await overlay.ask() }
-        }
+        await desktop.onType { typed in if typed == 1 { await overlay.pause(looks: 3, thenAsk: true) } }
         let out = await tools().call("type", ["text": .string(String(repeating: "w", count: 30))])
         #expect(out.isError)
         #expect(text(out) == "Error: Typed 12 of 30 characters, then stopped. waiting for the user's answer")

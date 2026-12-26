@@ -43,6 +43,16 @@ public protocol Transcriber: AnyObject {
     func cancel()
 }
 
+/// What a hold's waits and deadlines go by: the system's clock, or a test's own.
+@MainActor
+public struct HoldClock {
+    var now: @MainActor () -> ContinuousClock.Instant = { .now }
+    /// Returns early once its task is cancelled.
+    var sleep: @MainActor (Duration) async -> Void = { try? await Task.sleep(for: $0) }
+
+    public nonisolated init() {}
+}
+
 /// One push-to-talk hold. Wispr listens while the user's app keeps focus (right ⌥ + a key must still reach it); at key-up
 /// Stardive takes focus so Wispr's paste lands in Stardive's panel. Apple's recognizer runs alongside as the fallback.
 /// Each hold ends in one outcome, the pill leaves with it, and focus goes back to the app the user was in.
@@ -103,6 +113,7 @@ public final class PushToTalk {
     private let apple: Transcriber
     private let engine: () -> VoiceEngine
     private let timing: Timing
+    private let clock: HoldClock
     private let log: (String) -> Void
 
     /// The engine of the hold whose key is down.
@@ -173,9 +184,10 @@ public final class PushToTalk {
     private var release: Task<Void, Never>?
 
     public init(wispr: WisprLink, panel: CapturePanel, focus: FocusTracker, apple: Transcriber,
-                engine: @escaping () -> VoiceEngine, timing: Timing = Timing(), log: @escaping (String) -> Void) {
+                engine: @escaping () -> VoiceEngine, timing: Timing = Timing(), clock: HoldClock = HoldClock(),
+                log: @escaping (String) -> Void) {
         (self.wispr, self.panel, self.focus, self.apple) = (wispr, panel, focus, apple)
-        (self.engine, self.timing, self.log) = (engine, timing, log)
+        (self.engine, self.timing, self.clock, self.log) = (engine, timing, clock, log)
     }
 
     /// Key down.
@@ -240,7 +252,7 @@ public final class PushToTalk {
             }
         }
         listener = chosen
-        began = .now
+        began = clock.now()
         return chosen
     }
 
@@ -250,7 +262,7 @@ public final class PushToTalk {
     @discardableResult
     public func keyUp() -> Task<Outcome, Never>? {
         guard let current = listener else { return nil }
-        if ContinuousClock.now - began < timing.tap, !continuesWispr {
+        if clock.now() - began < timing.tap, !continuesWispr {
             log("let go at once: a tap, not a hold")
             abandon()
             return Task { .dropped }
@@ -339,7 +351,7 @@ public final class PushToTalk {
     private func guardStalePaste() {
         guard let stop = cancelledStopAt else { return }
         cancelledStopAt = nil
-        guard ContinuousClock.now < stop + timing.pasteDeadline, pasted.isEmpty else { return }  // Already landed: clearing the field drops it.
+        guard clock.now() < stop + timing.pasteDeadline, pasted.isEmpty else { return }  // Already landed: clearing the field drops it.
         log("a cancelled hold's paste may still land; until this hold's stop it won't count as this hold's")
         carried.append(Carried(wispr: "", awaitingPaste: true, stopped: stop, cancelled: true, apple: nil))
     }
@@ -352,7 +364,7 @@ public final class PushToTalk {
         let owed = carried.contains(where: \.awaitingPaste) ? wisprStopped : nil
         guard let stopped = [owed, cancelledStop].compactMap({ $0 }).max() else { return nil }
         let end = stopped + timing.restartGrace
-        return ContinuousClock.now < end ? end : nil
+        return clock.now() < end ? end : nil
     }
 
     /// Starts Wispr for `token` once the owed paste lands (taken by its hold) or, while still held, at `graceEnd`.
@@ -360,17 +372,17 @@ public final class PushToTalk {
     private func startWhenPasted(_ token: Int, graceEnd: ContinuousClock.Instant) async {
         while pasted.isEmpty {
             guard token == hold, !Task.isCancelled else { return }
-            let now = ContinuousClock.now
+            let now = clock.now()
             if listener != nil {
                 if now >= graceEnd { break }
             } else if !carried.contains(where: { $0.awaitingPaste && $0.stopped.map { now < $0 + timing.pasteDeadline } == true }) {
                 break
             }
-            try? await Task.sleep(for: timing.poll)
+            await clock.sleep(timing.poll)
         }
         guard token == hold, !Task.isCancelled else { return }
         if !pasted.isEmpty, let index = carried.firstIndex(where: \.awaitingPaste) {
-            guard let landed = await settledPaste(after: 0, until: .now, token) else { return }
+            guard let landed = await settledPaste(after: 0, until: clock.now(), token) else { return }
             carried[index].take(landed.text)
             panel.clearText()
             log("an earlier hold's paste landed before Wispr restarted")
@@ -489,7 +501,7 @@ public final class PushToTalk {
         // A held Wispr hold hasn't taken focus yet: take it now, so the cancelled words land in the panel.
         if !holdsFocus { takeFocus() }
         let token = hold, stopWispr = wisprLive
-        if !stopWispr, pasted.isEmpty, let stopped = wisprStopped, ContinuousClock.now < stopped + timing.pasteDeadline {
+        if !stopWispr, pasted.isEmpty, let stopped = wisprStopped, clock.now() < stopped + timing.pasteDeadline {
             cancelledStopAt = stopped
         }
         release?.cancel()
@@ -529,7 +541,7 @@ public final class PushToTalk {
         wispr.stopHandsFree()
         wisprLive = false
         wisprStranded = false
-        wisprStopped = .now
+        wisprStopped = clock.now()
     }
 
     /// Brings the panel forward with the field focused, remembering the app to go back to (unless the panel already holds
@@ -561,12 +573,12 @@ public final class PushToTalk {
     /// Takes focus, asking again every `focusRetry`, until the panel is key; false after `keyWait` or once superseded.
     private func focusPanel(_ token: Int) async -> Bool {
         if !holdsFocus { takeFocus() }
-        let deadline = ContinuousClock.now + timing.keyWait
+        let deadline = clock.now() + timing.keyWait
         var asked = false
         while true {
-            let limit = min(timing.focusRetry, deadline - ContinuousClock.now)
+            let limit = min(timing.focusRetry, deadline - clock.now())
             if await waitFor(limit, token, { self.panel.isKey }) { return true }
-            guard token == hold, !Task.isCancelled, ContinuousClock.now < deadline else { return false }
+            guard token == hold, !Task.isCancelled, clock.now() < deadline else { return false }
             if !asked { log("capture panel not key yet; asking again") }
             asked = true
             panel.focus()
@@ -577,7 +589,7 @@ public final class PushToTalk {
     /// hold is taken by that hold as it lands, or no longer waited for once its deadline passes.
     private func takeOwedPastes(_ token: Int) async {
         while let index = carried.firstIndex(where: \.awaitingPaste) {
-            let due = carried[index].stopped.map { $0 + timing.pasteDeadline } ?? .now
+            let due = carried[index].stopped.map { $0 + timing.pasteDeadline } ?? clock.now()
             let landed = await settledPaste(after: 0, until: due, token)
             guard token == hold, !Task.isCancelled else { return }
             carried[index].awaitingPaste = false
@@ -592,7 +604,7 @@ public final class PushToTalk {
     /// After this hold's stop: pastes still owed to earlier holds land first, each taken by its hold until its own
     /// deadline; what lands after them is this hold's. Nil if nothing of this hold's arrives by `pasteDeadline`.
     private func ownPaste(_ token: Int) async -> String? {
-        let deadline = ContinuousClock.now + timing.pasteDeadline
+        let deadline = clock.now() + timing.pasteDeadline
         guard let consumed = await earlierPastes(token, while: { _ in true }) else { return nil }
         return await settledPaste(after: consumed, until: deadline, token)?.text
     }
@@ -602,7 +614,7 @@ public final class PushToTalk {
     private func earlierPastes(_ token: Int, while include: (Carried) -> Bool) async -> Int? {
         var consumed = 0
         while let index = carried.firstIndex(where: \.awaitingPaste), include(carried[index]) {
-            let due = carried[index].stopped.map { $0 + timing.pasteDeadline } ?? .now
+            let due = carried[index].stopped.map { $0 + timing.pasteDeadline } ?? clock.now()
             let landed = await settledPaste(after: consumed, until: due, token)
             guard token == hold else { return nil }
             carried[index].awaitingPaste = false
@@ -622,7 +634,7 @@ public final class PushToTalk {
             first.continuation = continuation
             Task { first.resume(await task.value) }
             Task { [timing] in
-                try? await Task.sleep(for: timing.finishCeiling)
+                await clock.sleep(timing.finishCeiling)
                 first.resume(nil)
             }
         }
@@ -634,11 +646,11 @@ public final class PushToTalk {
     /// nothing arrives by `deadline` or the hold is superseded.
     private func settledPaste(after consumed: Int, until deadline: ContinuousClock.Instant, _ token: Int) async -> (text: String, length: Int)? {
         func tail(_ text: String) -> String { String(text.dropFirst(consumed)).trimmingCharacters(in: .whitespacesAndNewlines) }
-        guard await waitFor(deadline - ContinuousClock.now, token, { !tail(self.panel.text).isEmpty }) else { return nil }
+        guard await waitFor(deadline - clock.now(), token, { !tail(self.panel.text).isEmpty }) else { return nil }
         log("Wispr text arrived")
         var last = panel.text
         for _ in 0..<8 {
-            try? await Task.sleep(for: timing.settle)
+            await clock.sleep(timing.settle)
             if panel.text == last { break }
             last = panel.text
         }
@@ -650,7 +662,7 @@ public final class PushToTalk {
     /// After a cancel: keeps the hidden field focused until Wispr's paste (the words the user cancelled) lands there, not in
     /// the user's app, or `pasteDeadline` passes.
     private func discardLatePaste(_ token: Int) async {
-        if let late = await settledPaste(after: 0, until: ContinuousClock.now + timing.pasteDeadline, token) {
+        if let late = await settledPaste(after: 0, until: clock.now() + timing.pasteDeadline, token) {
             log("discarded cancelled Wispr text (\(late.text.count) characters)")
             panel.clearText()
             cancelledStopAt = nil
@@ -670,10 +682,10 @@ public final class PushToTalk {
 
     /// False at the deadline, on cancellation, or once a newer hold or a cancel supersedes `token`.
     private func waitFor(_ limit: Duration, _ token: Int, _ condition: () -> Bool) async -> Bool {
-        let deadline = ContinuousClock.now + limit
+        let deadline = clock.now() + limit
         while !condition() {
-            guard ContinuousClock.now < deadline, !Task.isCancelled, token == hold else { return false }
-            try? await Task.sleep(for: timing.poll)
+            guard clock.now() < deadline, !Task.isCancelled, token == hold else { return false }
+            await clock.sleep(timing.poll)
         }
         return token == hold
     }

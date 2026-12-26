@@ -46,9 +46,12 @@ struct KeyTurnTests {
         }
     }
     let system = System()
+    let clock = SkippingClock()
     let three: [TurnInput] = [.text("a"), .text("b"), .text("c")]
 
-    func take(between: (Int) async throws -> Void = { _ in }) async throws -> Turn { try await KeyTurn.take(system, three, between: between) }
+    func take(between: (Int) async throws -> Void = { _ in }) async throws -> Turn {
+        try await KeyTurn.take(system, three, clock: clock, between: between)
+    }
 
     @Test func aTurnGivesEverythingThenGoesBack() async throws {
         #expect(try await take() == Turn(given: 3, end: .done))

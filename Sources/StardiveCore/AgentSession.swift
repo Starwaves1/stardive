@@ -47,6 +47,7 @@ public final class AgentSession: @unchecked Sendable {
     private var _stderrTail = Data()
     private var broken = false
     private let sendTimeout: Duration
+    private let leaveWait: DispatchTimeInterval
     /// Stardive itself: its processes under claude are asked to leave instead of killed outright.
     private let ownExecutable: String?
 
@@ -55,12 +56,14 @@ public final class AgentSession: @unchecked Sendable {
         onEvent: @escaping @Sendable (AgentEvent) -> Void,
         onExit: @escaping @Sendable (State) -> Void = { _ in },
         sendTimeout: Duration = AgentSession.sendTimeout,
+        leaveWait: DispatchTimeInterval = AgentSession.leaveWait,
         ownExecutable: String? = Bundle.main.executablePath
     ) {
         self.command = command
         self.onEvent = onEvent
         self.onExit = onExit
         self.sendTimeout = sendTimeout
+        self.leaveWait = leaveWait
         self.ownExecutable = ownExecutable
     }
 
@@ -133,7 +136,7 @@ public final class AgentSession: @unchecked Sendable {
             closeStdin()
             guard !own.isEmpty else { return }
             let started = own.map { ($0, ProcessTree.started($0)) }
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + Self.leaveWait) {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + leaveWait) {
                 // The same process still, not a later one by its number.
                 for (pid, start) in started where start != nil && ProcessTree.started(pid) == start { kill(pid, SIGKILL) }
             }
