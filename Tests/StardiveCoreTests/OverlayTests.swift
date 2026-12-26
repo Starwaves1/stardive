@@ -14,11 +14,15 @@ actor RecordingOverlay: Overlay {
     var calling = false
     var endedCall: String?
     var asking = false
+    /// How many more times input finds the user talking before the user is done; nil: until `pause(false)`.
+    private var looksLeft: Int?
     /// Claude's pointer: every cursor request, in order.
     var cursor: [OverlayRequest] = []
 
     func failing(_ message: String) { failure = message }
-    func pause(_ on: Bool) { paused = on }
+    func pause(_ on: Bool) { (paused, looksLeft) = (on, nil) }
+    /// The user talks until input has found it so `count` times.
+    func pause(looks count: Int) { (paused, looksLeft) = (true, count) }
     func heard(host: String) { hosts.insert(host) }
     func end() { live = false }
     func startCall() { calling = true }
@@ -26,6 +30,9 @@ actor RecordingOverlay: Overlay {
 
     func send(_ request: OverlayRequest) throws -> OverlayReply {
         if let failure { throw DesktopError(failure) }
+        if case .inputGate = request, let left = looksLeft {
+            if left == 0 { pause(false) } else { looksLeft = left - 1 }
+        }
         switch request {
         case .inputGate, .saidHost, .step, .requestConnector, .requestClaudeCode, .endCall: break
         case .cursorMove, .cursorHide: cursor.append(request)

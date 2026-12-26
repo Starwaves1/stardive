@@ -43,6 +43,19 @@ public enum InputRoute: String, Sendable, Equatable {
 public final class QuietInput: @unchecked Sendable {
     public static let probe: Duration = .milliseconds(250)
 
+    /// How long input waits for each thing. Tests pass their own.
+    public struct Timing: Sendable {
+        var probe = QuietInput.probe
+        var typeProbe = QuietInput.typeProbe
+        var fieldSettle = QuietInput.fieldSettle
+        var sheetWait = QuietInput.sheetWait
+        var windowWait = QuietInput.windowWait
+        var followPoll: Duration = .milliseconds(20)
+
+        public init() {}
+    }
+
+    private let timing: Timing
     private let lock = NSLock()
     /// Apps that showed no sign of typing posted to them, and apps that did.
     private var ignoresKeys: Set<String> = []
@@ -69,7 +82,7 @@ public final class QuietInput: @unchecked Sendable {
         static let openLocation = KeyCombo(keyCode: KeyCombo.keyCodes["l"]!, flags: .maskCommand)
     }
 
-    public init() {}
+    public init(timing: Timing = Timing()) { self.timing = timing }
 
     /// The window Claude last clicked, scrolled, dragged in, opened or moved.
     public var target: TargetWindow? { lock.withLock { aimed } }
@@ -154,7 +167,7 @@ public final class QuietInput: @unchecked Sendable {
         }
         if !foreground {
             if let app, await takesPostedClicks(app, button, desktop) {
-                switch try await desktop.backgroundClick(at: point, button: button, count: count, in: app, display: display, probe: Self.probe) {
+                switch try await desktop.backgroundClick(at: point, button: button, count: count, in: app, display: display, probe: timing.probe) {
                 case .changed: return .background
                 case .unchanged:
                     log("\(app.key) showed no change after a background click")
@@ -204,7 +217,7 @@ public final class QuietInput: @unchecked Sendable {
         if let app {
             await aim(at: app, desktop)
             if !foreground, !app.isPhoneMirror {
-                switch try await desktop.backgroundScroll(at: point, dx: dx, dy: dy, in: app, display: display, probe: Self.probe) {
+                switch try await desktop.backgroundScroll(at: point, dx: dx, dy: dy, in: app, display: display, probe: timing.probe) {
                 case .changed: return .background
                 case .unchanged: return .unverifiedScroll
                 case .skipped: break
@@ -364,12 +377,12 @@ public final class QuietInput: @unchecked Sendable {
     /// with nothing to tell by.
     private func typeChecked(_ desktop: any Desktop, _ chunk: String, to target: TargetWindow) async throws -> BackgroundOutcome {
         let before = await desktop.focusedValue(of: target.pid)
-        let seen = try await desktop.backgroundType(chunk, in: target, probe: Self.typeProbe)
+        let seen = try await desktop.backgroundType(chunk, in: target, probe: timing.typeProbe)
         if seen == .changed { return .changed }
         if seen == .skipped {
             _ = try await desktop.backgroundType(chunk, to: target.pid)
             guard before != nil else { return .skipped }
-            try await Task.sleep(for: Self.typeProbe)
+            try await Task.sleep(for: timing.typeProbe)
         }
         // The focused element can be stale (Zen's is, once inactive), so only a change says anything on its own.
         guard let before, let now = await desktop.focusedValue(of: target.pid) else { return seen }
@@ -411,7 +424,7 @@ public final class QuietInput: @unchecked Sendable {
             try await Self.pressMenuOrKey(desktop, OpenedField.openLocation, in: target)
             leaveAddressBar()
         }
-        try await Task.sleep(for: Self.fieldSettle)
+        try await Task.sleep(for: timing.fieldSettle)
     }
 
     private static func pressMenuOrKey(_ desktop: any Desktop, _ combo: KeyCombo, in target: TargetWindow) async throws {
@@ -440,7 +453,7 @@ public final class QuietInput: @unchecked Sendable {
         if case .besideHim = aim, worked.app.isBrowser, combo.opensAddressBar { opening = .addressBar }
         // A browser's ⌘T opens a tab in the same window: nothing to wait for.
         let changesWindow = combo.changesWindow && !(worked.app.isBrowser && combo.opensAddressBar)
-        let wait: Duration = opening == .goToFolder ? Self.sheetWait : changesWindow ? Self.windowWait : .zero
+        let wait: Duration = opening == .goToFolder ? timing.sheetWait : changesWindow ? timing.windowWait : .zero
         let follow: @Sendable () async -> Void = { await self.follow(desktop, from: worked, known: known, within: wait) }
         let route = try await press(desktop, combo, aim: aim, foreground: foreground, follow: follow)
         // After a turn the focused window is the user's.
@@ -473,7 +486,7 @@ public final class QuietInput: @unchecked Sendable {
                 if let now = await desktop.refresh(focused), now.window == id { return await self.aim(at: now, desktop) }
             }
             guard ContinuousClock.now < deadline, !Task.isCancelled else { return }
-            try? await Task.sleep(for: .milliseconds(20))
+            try? await Task.sleep(for: timing.followPoll)
         }
     }
 

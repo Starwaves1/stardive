@@ -3,6 +3,24 @@ import Foundation
 import Testing
 @testable import StardiveCore
 
+extension KeyTurn.Timing {
+    /// No wait runs out, however late a loaded machine looks again.
+    static var patient: Self {
+        var timing = Self()
+        (timing.gapWait, timing.holdWait) = (.seconds(30), .seconds(60))
+        (timing.switchWait, timing.backWait, timing.forceWait) = (.seconds(30), .seconds(30), .seconds(30))
+        (timing.gapPoll, timing.secondLook, timing.settle) = (.milliseconds(1), .milliseconds(1), .milliseconds(1))
+        return timing
+    }
+
+    /// For what never comes: these waits do run out, soon.
+    static func patient(except waits: WritableKeyPath<Self, Duration>...) -> Self {
+        var timing = patient
+        for wait in waits { timing[keyPath: wait] = .milliseconds(5) }
+        return timing
+    }
+}
+
 /// The user's window gets the keyboard back after every turn, whatever happened during it.
 struct KeyTurnTests {
     final class System: TurnSystem, @unchecked Sendable {
@@ -48,7 +66,16 @@ struct KeyTurnTests {
     let system = System()
     let three: [TurnInput] = [.text("a"), .text("b"), .text("c")]
 
-    func take(between: (Int) async throws -> Void = { _ in }) async throws -> Turn { try await KeyTurn.take(system, three, between: between) }
+    func take(_ timing: KeyTurn.Timing = .patient, between: (Int) async throws -> Void = { _ in }) async throws -> Turn {
+        try await KeyTurn.take(system, three, timing: timing, between: between)
+    }
+
+    @Test func outsideTestsItWaitsThisLong() {
+        let timing = KeyTurn.Timing()
+        #expect((timing.gapWait, timing.holdWait, timing.gapPoll) == (.seconds(1), .seconds(2), .milliseconds(3)))
+        #expect((timing.secondLook, timing.settle, timing.poll) == (.milliseconds(8), .milliseconds(30), .milliseconds(1)))
+        #expect((timing.switchWait, timing.backWait, timing.forceWait) == (.milliseconds(150), .milliseconds(150), .milliseconds(600)))
+    }
 
     @Test func aTurnGivesEverythingThenGoesBack() async throws {
         #expect(try await take() == Turn(given: 3, end: .done))
@@ -77,20 +104,20 @@ struct KeyTurnTests {
 
     @Test func aSwitchNotConfirmedGivesNothing() async throws {
         system.confirms = ["user"]
-        #expect(try await take() == Turn(given: 0, end: .refused))
+        #expect(try await take(.patient(except: \.switchWait)) == Turn(given: 0, end: .refused))
         #expect(system.log == ["hold", "to claudes", "to user", "release"])
     }
 
     @Test func hisWindowIsRaisedWhenGoingBackIsNotConfirmedAndNoTurnFollows() async throws {
         system.confirms = ["claudes"]
         system.typesAfter = 1
-        #expect(try await take() == Turn(given: 1, end: .refused))
+        #expect(try await take(.patient(except: \.backWait, \.forceWait)) == Turn(given: 1, end: .refused))
         #expect(system.log.suffix(3) == ["to user", "raise user", "release"])
     }
 
     @Test func hisWindowBackAfterRaisingItLetsTurnsGoOn() async throws {
         (system.confirms, system.raisingWorks, system.typesAfter) = (["claudes"], true, 1)
-        #expect(try await take() == Turn(given: 1, end: .interrupted))
+        #expect(try await take(.patient(except: \.backWait)) == Turn(given: 1, end: .interrupted))
         #expect(system.log.suffix(3) == ["to user", "raise user", "release"])
     }
 
@@ -160,7 +187,13 @@ struct KeyTurnTests {
 
     @Test func someoneWhoNeverPausesOnlyDelaysIt() async throws {
         system.idles = [0.02]
-        #expect(try await take().end == .done)
+        #expect(try await take(.patient(except: \.gapWait)).end == .done)
+    }
+
+    @Test func someoneWhoseKeysAreAlwaysOnTheirWayKeepsThem() async throws {
+        system.idles = [0.01]
+        #expect(try await take(.patient(except: \.gapWait, \.holdWait)) == Turn(given: 0, end: .refused))
+        #expect(system.log.isEmpty)
     }
 
     @Test func noTurnWhenHisKeysCantBeHeldOrHisAppHasAMenuOpen() async throws {

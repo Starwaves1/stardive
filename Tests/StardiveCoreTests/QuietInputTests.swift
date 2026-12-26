@@ -3,12 +3,22 @@ import Foundation
 import Testing
 @testable import StardiveCore
 
+extension QuietInput.Timing {
+    /// Every wait runs out soon. What the test's desktop does at once is seen by the first look, before any wait can.
+    static var brief: Self {
+        var timing = Self()
+        (timing.typeProbe, timing.fieldSettle) = (.milliseconds(1), .milliseconds(1))
+        (timing.sheetWait, timing.windowWait, timing.followPoll) = (.milliseconds(5), .milliseconds(5), .milliseconds(1))
+        return timing
+    }
+}
+
 /// Clicks and scrolls take the quietest route that works and borrow the user's pointer only when an app ignores the rest.
 struct QuietInputTests {
     let desktop = RecordingDesktop()
     let overlay = RecordingOverlay()
     let sink = LogSink()
-    let quiet = QuietInput()
+    let quiet = QuietInput(timing: .brief)
     let safari = TargetApp(pid: 41, bundleID: "com.apple.Safari", window: 7, bounds: CGRect(x: 0, y: 0, width: 1440, height: 900))
     let notes = TargetApp(pid: 42, bundleID: "com.apple.Notes", window: 8, bounds: CGRect(x: 0, y: 0, width: 1440, height: 900))
 
@@ -463,15 +473,21 @@ struct TargetWindowTests {
     let desktop = RecordingDesktop()
     let overlay = RecordingOverlay()
     let sink = LogSink()
-    let quiet = QuietInput()
+    var quiet = QuietInput(timing: .brief)
     /// Claude's Safari on the DELL (display 2); the user's own app (pid 99) is frontmost on the built-in display.
     let safari = TargetApp(pid: 41, bundleID: "com.apple.Safari", window: 7, bounds: CGRect(x: -1900, y: -100, width: 1200, height: 800))
 
     var tools: StardiveTools {
-        StardiveTools(desktop: desktop, overlay: overlay, settle: .zero, seen: .testing, quiet: quiet, log: sink.write)
+        StardiveTools(desktop: desktop, overlay: overlay, settle: .zero, gatePoll: .milliseconds(5), seen: .testing, quiet: quiet, log: sink.write)
     }
 
     func text(_ out: ToolOutput) -> String { out.content.first?["text"]?.string ?? "" }
+
+    @Test func outsideTestsItWaitsThisLong() {
+        let timing = QuietInput.Timing()
+        #expect((timing.probe, timing.typeProbe, timing.fieldSettle) == (.milliseconds(250), .milliseconds(200), .milliseconds(50)))
+        #expect((timing.sheetWait, timing.windowWait, timing.followPoll) == (.milliseconds(150), .milliseconds(400), .milliseconds(20)))
+    }
 
     func twoDisplays() async {
         await desktop.set(displays: [DisplayToolTests.main, DisplayToolTests.left], front: 1)
@@ -637,11 +653,7 @@ struct TargetWindowTests {
     @Test func aHoldMidTypingStillStopsBackgroundTyping() async {
         let n = await clickIntoSafari()
         let overlay = overlay
-        await desktop.onType { typed in
-            guard typed == 1 else { return }
-            await overlay.pause(true)
-            Task { try? await Task.sleep(for: .milliseconds(40)); await overlay.pause(false) }
-        }
+        await desktop.onType { typed in if typed == 1 { await overlay.pause(looks: 2) } }
         let out = await tools.call("type", ["text": .string(String(repeating: "y", count: 30))])
         #expect(out.isError)
         #expect(text(out).contains("Typed up to 12 of 30 characters before the user started talking"))
@@ -919,11 +931,7 @@ struct TargetWindowTests {
     @Test func theRestOfAnInterruptedAddressIsAddedNotReplaced() async {
         let n = await press(openLocation, "cmd+l", in: zen)
         let overlay = overlay
-        await desktop.onType { typed in
-            guard typed == 1 else { return }
-            await overlay.pause(true)
-            Task { try? await Task.sleep(for: .milliseconds(40)); await overlay.pause(false) }
-        }
+        await desktop.onType { typed in if typed == 1 { await overlay.pause(looks: 2) } }
         #expect(await tools.call("type", ["text": "example.com/abc"]).isError)
         #expect(!(await tools.call("type", ["text": "abc"]).isError))
         #expect(await actions(after: n) == [
@@ -1155,7 +1163,10 @@ struct TargetWindowTests {
     var newTarget: TargetWindow { TargetWindow(newWindow, in: [DisplayToolTests.main, DisplayToolTests.left]) }
 
     /// Before, ⌘N left the target on the old document: the next typing raised it again and went into it.
-    @Test(arguments: [0, 120]) func typingAfterANewWindowGoesIntoItNotTheOldOne(_ appearsAfter: Int) async throws {
+    @Test(arguments: [0, 20]) mutating func typingAfterANewWindowGoesIntoItNotTheOldOne(_ appearsAfter: Int) async throws {
+        var timing = QuietInput.Timing.brief
+        timing.windowWait = .seconds(30)  // A loaded machine may show the window seconds late.
+        quiet = QuietInput(timing: timing)
         let n = await clickIntoSafari()
         await desktop.set(keyWindow: 7, of: 41)
         let new = try KeyCombo.parse("cmd+n")
