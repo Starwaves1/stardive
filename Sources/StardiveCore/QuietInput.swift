@@ -225,8 +225,8 @@ public final class QuietInput: @unchecked Sendable {
 
     /// How long the target window gets to change after the first chunk of background typing.
     public static let typeProbe: Duration = .milliseconds(200)
-    /// Characters typed between looks at whether the user started talking: about 100 ms at LiveDesktop's 8 ms a character.
-    static let typeChunk = 12
+    /// Characters typed between looks at whether the user started talking: one burst, about 10 ms.
+    static let typeChunk = TypingBurst.limit
 
     /// Types `text` where `aim` says, in chunks, calling `between` (with the characters typed so far) before each one but
     /// the first; what it throws stops the typing. An app that drops posted events, or `foreground`, gets one focus loan

@@ -595,15 +595,17 @@ struct LiveDesktop: Desktop {
 
     func focusedValue(of pid: Int32) async -> String? { WindowAX.focusedValue(pid: pid) }
 
-    /// Typing, to `pid` alone or (nil) as the frontmost app would get it.
+    /// Typing, to `pid` alone or (nil) as the frontmost app would get it. Every character is a key event of its own: apps differ in
+    /// what they make of one that carries several.
     private func type(_ text: String, to pid: pid_t?) async throws {
-        for char in text {
-            if char == "\n" || char == "\r" {
+        for step in TypingBurst.split(text) {
+            switch step {
+            case .burst(let characters):
+                for char in characters { try type(char, to: pid) }
+                try await Task.sleep(for: TypingBurst.pause)
+            case .newline:
                 try await key(KeyCombo(keyCode: 36), to: pid)
-                continue
             }
-            try type(char, to: pid)
-            try await Task.sleep(for: .milliseconds(8))
         }
     }
 
