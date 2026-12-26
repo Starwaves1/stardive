@@ -59,7 +59,9 @@ public final class PushToTalk {
         public var keyWait: Duration = .seconds(1)
         /// While waiting for the panel to become key, how often to ask for focus again.
         public var focusRetry: Duration = .milliseconds(150)
-        public var pasteDeadline: Duration = .seconds(3)
+        /// After a stop, the most to wait for Wispr's paste, with focus held from the user's app. Of 250 pastes, 248 landed
+        /// within 1.5 s; the slowest took 2.3 s. A later one lands wherever the user is.
+        public var pasteDeadline: Duration = .milliseconds(1500)
         /// How long the field must stay unchanged after a paste lands before it counts as whole.
         public var settle: Duration = .milliseconds(100)
         /// After stop-hands-free, the most a new hold waits for that paste before starting Wispr again: a start right
@@ -68,7 +70,7 @@ public final class PushToTalk {
         /// The most a hold waits for Apple's transcript after key-up, whatever the recognizer does.
         public var finishCeiling: Duration = .seconds(3)
         public var poll: Duration = .milliseconds(50)
-        /// A hold let go sooner is a stray tap: no words, no 3 s wait for them. The shortest of 148 holds that had words
+        /// A hold let go sooner is a stray tap: no words, no 1.5 s wait for them. The shortest of 148 holds that had words
         /// lasted 0.68 s; 11 of the 23 that had none lasted at most 0.33 s.
         public var tap: Duration = .milliseconds(350)
 

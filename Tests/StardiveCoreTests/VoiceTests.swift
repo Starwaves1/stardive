@@ -813,7 +813,7 @@ struct PushToTalkTests {
     @Test func defaultTimingSettlesFastButWaitsForSlowWispr() {
         let timing = PushToTalk.Timing()
         #expect(timing.settle == .milliseconds(100))
-        #expect(timing.pasteDeadline == .seconds(3))
+        #expect(timing.pasteDeadline == .milliseconds(1500))
         #expect(timing.restartGrace == .milliseconds(600))
         #expect(timing.keyWait == .seconds(1))
         #expect(timing.tap == .milliseconds(350))
