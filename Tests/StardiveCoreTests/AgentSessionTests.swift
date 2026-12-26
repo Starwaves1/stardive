@@ -3,8 +3,9 @@ import Foundation
 import Testing
 @testable import StardiveCore
 
-/// Runs AgentSession against small shell scripts standing in for `claude`.
-@Suite(.serialized)
+/// Runs AgentSession against small shell scripts standing in for `claude`. One at a time: all at once, their blocking sends and process
+/// starts hold up the whole run's first half second, and tests elsewhere that watch for something 60 ms long miss it.
+@Suite(.serialized, .deadlockLimit)
 struct AgentSessionTests {
     final class Recorder: @unchecked Sendable {
         private let lock = NSLock()
@@ -99,7 +100,8 @@ struct AgentSessionTests {
         let s = AgentSession(
             command: .init(executable: "/bin/bash", arguments: ["-c", "/bin/zsh '\(dir.path)/own.sh' & sleep 300 & echo $! > '\(dir.path)/other'; wait"],
                            environment: ["PATH": "/usr/bin:/bin"], workingDirectory: dir.path),
-            onEvent: rec.add, onExit: rec.exited, ownExecutable: "/bin/zsh")
+            onEvent: rec.add, onExit: rec.exited, ownExecutable: "/bin/zsh",
+            leaveWait: leaves ? AgentSession.leaveWait : .milliseconds(200))
         try s.start()
         func pid(_ name: String) -> pid_t? {
             (try? String(contentsOf: dir.appending(path: name), encoding: .utf8)).flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
@@ -118,7 +120,7 @@ struct AgentSessionTests {
     @Test func aMessageLargerThanThePipeWaitsForClaudeToRead() async throws {
         let rec = Recorder()
         let s = try session(#"""
-        sleep 1
+        sleep 0.2
         line=$(head -n 1 | wc -c | tr -d ' ')
         echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"got $line\"}]}}"
         """#, rec)
