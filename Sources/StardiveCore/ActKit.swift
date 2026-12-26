@@ -67,18 +67,18 @@ public enum ActKit {
         return data
 
     def screenshot(): return act("screenshot")
-    def click(x, y, button="left", count=1, foreground=False): return act("click", x=x, y=y, button=button, count=count, foreground=foreground)
-    def type(text, foreground=False): return act("type", text=text, foreground=foreground)
-    def key(combo, foreground=False): return act("key", combo=combo, foreground=foreground)
-    def scroll(x, y, direction, pixels=400, foreground=False): return act("scroll", x=x, y=y, direction=direction, pixels=pixels, foreground=foreground)
-    def drag(from_x, from_y, to_x, to_y): return act("drag", from_x=from_x, from_y=from_y, to_x=to_x, to_y=to_y)
+    def click(x, y, button="left", count=1, foreground=False, screenshot=True): return act("click", x=x, y=y, button=button, count=count, foreground=foreground, screenshot=screenshot)
+    def type(text, foreground=False, screenshot=True): return act("type", text=text, foreground=foreground, screenshot=screenshot)
+    def key(combo, foreground=False, screenshot=True): return act("key", combo=combo, foreground=foreground, screenshot=screenshot)
+    def scroll(x, y, direction, pixels=400, foreground=False, screenshot=True): return act("scroll", x=x, y=y, direction=direction, pixels=pixels, foreground=foreground, screenshot=screenshot)
+    def drag(from_x, from_y, to_x, to_y, screenshot=True): return act("drag", from_x=from_x, from_y=from_y, to_x=to_x, to_y=to_y, screenshot=screenshot)
     def open_app(name): return act("open_app", name=name)
     def open_url(url): return act("open_url", url=url)
     def wait(ms=500): return act("wait", ms=ms)
     def say(text, **style): return act("say", text=text, **style)
     def draw_shape(kind, x, y, **more): return act("draw_shape", kind=kind, x=x, y=y, **more)
     def draw_text(text, x, y, **more): return act("draw_text", text=text, x=x, y=y, **more)
-    def clear_drawings(): return act("clear_drawings")
+    def clear_drawings(screenshot=True): return act("clear_drawings", screenshot=screenshot)
     def pixel(x, y): return tuple(act("pixel", x=x, y=y)["rgb"])
     def find_text(text): return act("find_text", text=text)["boxes"]
     """#

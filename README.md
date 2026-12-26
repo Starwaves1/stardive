@@ -178,8 +178,8 @@ Without it, the task runs at standard speed and Stardive tells you.
 
 **Screens.** Each action waits for the screen to settle (100 ms with no change, at least 120 ms, at most 1.5 s;
 blinking carets, other running animations and changes outside Claude's window are ignored) and returns a fresh JPEG
-of that display, at most 1024 pixels wide, or "Screen unchanged" when Claude has already seen it. Each message you
-send carries a current screenshot too.
+of that display, at most 1024 pixels wide, or "Screen unchanged" when Claude has already seen it. In a sequence it knows, Claude can pass `screenshot: false` to
+skip both on the steps before the last. Each message you send carries a current screenshot too.
 
 **Memory.** Small markdown files in `~/.local/share/stardive/memory/`, one category per folder (about-me, people,
 apps, preferences, procedures, places). An index goes into each session's prompt. Limits: 8 KB a file, 2 MB in all.
