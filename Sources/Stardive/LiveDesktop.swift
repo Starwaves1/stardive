@@ -29,6 +29,13 @@ struct LiveDesktop: Desktop {
 
     func actionWillStart(display: UInt32) async { await changes.actionWillStart(display: display) }
 
+    /// Starts watching the default display before the first action needs it. Without Screen Recording it does nothing, so
+    /// starting the MCP server never asks for it.
+    func warmUp() async {
+        guard CGPreflightScreenCaptureAccess(), let display = try? defaultDisplay() else { return }
+        await changes.warmUp(display: display.id)
+    }
+
     /// The settle grid's cells under `window` on `display`, or nil (everything counts) when it isn't there.
     private static func cells(of window: CGRect?, on display: UInt32) -> Set<Int>? {
         let frame = CGDisplayBounds(display)
@@ -1429,6 +1436,8 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
     /// The Stardive app, once found. It outlives this watcher, so it is never looked up again.
     private var stardive: SCRunningApplication?
     private let queue = DispatchQueue(label: "stardive.settle")
+    /// Every start and stop of the stream goes through here, so an action that comes during `warmUp` shares its stream.
+    private let switching = SerialWork()
     private var capture: SCStream?
     private var display: UInt32?
     /// The last frame, to compare the next one with; nil until a stream's first frame.
@@ -1452,11 +1461,22 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
     /// How long a fresh stream watches before an action: enough for three frames of a 10 fps spinner.
     static let baseline: TimeInterval = 0.3
 
+    /// Starts the stream ahead of the first action, unless one already did. A failure is left for that action to retry.
+    func warmUp(display id: UInt32) async {
+        do {
+            try await switching.run { [self] in
+                guard lock.withLock({ capture == nil }) else { return }
+                try await watch(id)
+                stopWhenIdle()
+            }
+        } catch {
+            StardiveLog.shared.write("mcp", "settle stream didn't warm up: \(error)")
+        }
+    }
+
     /// Before an action on `id`: what moves by itself there is known, and frames from here on are the action's own.
     func actionWillStart(display id: UInt32) async {
         guard (try? await watchRetrying(id)) != nil else { return }
-        // Counts as a use: the idle timer mustn't stop the stream under this action, and must once an action fails here.
-        stopWhenIdle()
         // The last action failed before its settle, so nothing was recorded since: watch afresh.
         lock.withLock {
             guard history.isFrozen else { return }
@@ -1538,16 +1558,21 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
 
     /// A stream can fail to start once (a display reconfiguring, capture being re-approved); try again before giving up.
     private func watchRetrying(_ wanted: UInt32) async throws {
-        do {
-            try await watch(wanted)
-        } catch {
-            StardiveLog.shared.write("mcp", "settle stream didn't start, retrying: \(error)")
-            await stop()
-            try await Task.sleep(for: .milliseconds(300))
-            try await watch(wanted)
+        try await switching.run { [self] in
+            do {
+                try await watch(wanted)
+            } catch {
+                StardiveLog.shared.write("mcp", "settle stream didn't start, retrying: \(error)")
+                await stop()
+                try await Task.sleep(for: .milliseconds(300))
+                try await watch(wanted)
+            }
+            // Counts as a use: the idle timer mustn't stop the stream under this action, and must once an action fails.
+            stopWhenIdle()
         }
     }
 
+    /// Only within `switching`, like `stop`.
     private func watch(_ wanted: UInt32) async throws {
         if lock.withLock({ display == wanted && capture != nil }) { return }
         await stop()
@@ -1604,8 +1629,11 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
         }
         Task { [weak self] in
             try? await Task.sleep(for: Self.idle)
-            guard let self, lock.withLock({ uses == ticket }) else { return }
-            await stop()
+            guard let self else { return }
+            try? await switching.run { [self] in
+                guard lock.withLock({ uses == ticket }) else { return }
+                await stop()
+            }
         }
     }
 

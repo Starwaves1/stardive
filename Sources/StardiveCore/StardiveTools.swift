@@ -32,6 +32,8 @@ public struct StardiveTools: Sendable {
     /// Tools that wait while the user talks and fail while a request waits for the user: input, and window moves that steal focus or switch Spaces.
     static let gatedTools = inputTools.union(["move_window", "set_fullscreen"])
 
+    /// `settle`: how long a drawing gets to reach the screen before its screenshot. Measured 2026-12-26 on a busy Mac: at
+    /// 35 ms most screenshots missed the drawing, at 90 ms one in 14 did, at 120 ms none.
     public init(desktop: any Desktop, overlay: any Overlay, settle: Duration = .milliseconds(120),
                 gatePoll: Duration = .milliseconds(100), pauseLimit: Duration = .seconds(10),
                 seen: SeenFrames = SeenFrames(),
