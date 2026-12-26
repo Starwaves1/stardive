@@ -105,8 +105,7 @@ struct DrawingToolTests {
     @Test func sayWithNoPlaceGoesByThePointerAndIsNotADrawing() async {
         let out = await tools.call("say", ["text": "  On it  "])
         #expect(!out.isError)
-        #expect(text(out).hasPrefix("said 5 characters by the pointer"))
-        #expect(out.content.contains { $0["type"] == "image" })
+        #expect(text(out) == "said 5 characters by the pointer.")
         #expect(await overlay.said == [Bubble("On it")])
         #expect(await overlay.drawings.isEmpty)
         #expect(await desktop.actions.isEmpty)
@@ -134,6 +133,31 @@ struct DrawingToolTests {
         #expect(await tools.call("say", ["text": "a", "color": "plaid"]).isError)
         #expect(await tools.call("say", ["text": .string(String(repeating: "a", count: 501))]).isError)
         #expect(await overlay.said.count == 1)
+    }
+
+    /// Screenshots leave the bubble out. The settle is far longer than a busy Mac's delays.
+    @Test func sayAnswersInTextAtOnceWithoutLookingAtTheScreen() async {
+        let tools = StardiveTools(desktop: desktop, overlay: overlay, settle: .seconds(60), seen: .testing, log: sink.write)
+        let start = ContinuousClock.now
+        let out = await tools.call("say", ["text": "On it"])
+        #expect(ContinuousClock.now - start < .seconds(30))
+        #expect(!out.isError)
+        #expect(out.content.map { $0["type"]?.string } == ["text"])
+        #expect(await desktop.shots.isEmpty)
+        #expect(sink.lines == ["said 5 characters by the pointer"])
+    }
+
+    static let drawingCalls: [(String, [String: JSONValue])] = [
+        ("draw_shape", ["kind": "rect", "x": 1, "y": 1, "w": 5, "h": 5]), ("draw_text", ["x": 1, "y": 1, "text": "a"]), ("clear_drawings", [:]),
+    ]
+
+    @Test(arguments: drawingCalls) func drawingsGetTimeToShowThenAScreenshot(_ name: String, _ args: [String: JSONValue]) async {
+        let tools = StardiveTools(desktop: desktop, overlay: overlay, seen: .testing, log: sink.write)
+        let start = ContinuousClock.now
+        let out = await tools.call(name, args)
+        #expect(ContinuousClock.now - start >= .milliseconds(120))
+        #expect(out.content.contains { $0["type"] == "image" })
+        #expect(await desktop.shots == [1])
     }
 
     @Test func inputWaitsWhileVoiceCaptureHoldsFocus() async {

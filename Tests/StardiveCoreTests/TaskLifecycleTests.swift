@@ -245,6 +245,51 @@ struct StopWithoutKeysTests {
         idle.secureInput(true, pointer: .zero, at: t0)
         #expect(idle.replies.current == nil)
     }
+
+    /// The app redraws its panel only when a tick leaves something different.
+    @Test func aTickWithNothingToNoticeChangesNothing() {
+        var idle = Conductor()
+        var busy = working()
+        var asking = working()
+        asking.grants.grant("claude_ai_Notion", .session)
+        _ = asking.finished("Which one?", pointer: .zero, at: t0 + 1)
+        for var c in [idle, busy, asking] {
+            let before = c
+            for second in stride(from: 2.0, through: 58, by: 2) {
+                let expired = c.tick(secureInput: false, pointer: CGPoint(x: second, y: 0), at: t0 + second)
+                #expect(!expired)
+            }
+            #expect(c == before)
+        }
+
+        _ = idle.tick(secureInput: true, pointer: .zero, at: t0)
+        let on = idle
+        _ = idle.tick(secureInput: true, pointer: .zero, at: t0 + 2)
+        #expect(idle == on)
+        #expect(on != Conductor())
+
+        _ = busy.tick(secureInput: false, pointer: .zero, at: t0 + 60)
+        #expect(busy.replies.current?.bubble.text == Conductor.stallNotice)
+    }
+
+    @Test func aTickStillNoticesSecureInputAndExpiresGrantsAndSessions() {
+        var c = working()
+        c.grants.grant("claude_ai_Notion", .session)
+        _ = c.tick(secureInput: false, pointer: .zero, at: t0 + 2)
+        _ = c.tick(secureInput: true, pointer: .zero, at: t0 + 4)
+        #expect(c.replies.current?.bubble.text == Conductor.secureInputNotice)
+        _ = c.finished("Done.", pointer: .zero, at: t0 + 10)
+        let expired = [188.0, 190, 192].map { c.tick(secureInput: true, pointer: .zero, at: t0 + $0) }
+        #expect(expired == [false, true, false])
+
+        let idle = c
+        _ = c.tick(secureInput: true, pointer: .zero, at: t0 + 4 * 3600 - 1)
+        #expect(c == idle)
+        #expect(c.grants.allows("claude_ai_Notion", always: []))
+        _ = c.tick(secureInput: true, pointer: .zero, at: t0 + 4 * 3600)
+        #expect(c != idle)
+        #expect(!c.grants.allows("claude_ai_Notion", always: []))
+    }
 }
 
 struct RobustnessTests {

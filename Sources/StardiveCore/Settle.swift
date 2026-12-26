@@ -66,6 +66,13 @@ public enum DirtyCells {
         return y * columns + x
     }
 
+    /// The columns and rows `cells` span; nil when there are none.
+    public static func span(of cells: Set<Int>) -> (columns: ClosedRange<Int>, rows: ClosedRange<Int>)? {
+        let (xs, ys) = (cells.map { $0 % columns }, cells.map { $0 / columns })
+        guard let left = xs.min(), let right = xs.max(), let top = ys.min(), let bottom = ys.max() else { return nil }
+        return (left...right, top...bottom)
+    }
+
     /// Whether two cells are within `radius` cells of each other on both axes.
     public static func near(_ a: Int, _ b: Int, radius: Int) -> Bool {
         abs(a % columns - b % columns) <= radius && abs(a / columns - b / columns) <= radius
@@ -136,6 +143,20 @@ public struct Settler: Sendable, Equatable {
     private var ignored = Set<Int>()
     /// How many frames changed each cell in the second half of the wait, when an action's own effect is mostly over.
     private var late: [Int: Int] = [:]
+    /// Frames seen, and those whose changes restarted the wait: only for `capReport`.
+    private var (frames, counted) = (0, 0)
+    /// The cells that restarted the wait in its second half.
+    private var holding = Set<Int>()
+
+    /// What kept a settle from ending, for the log: counts and grid positions, never what the screen showed.
+    public var capReport: String {
+        let place = DirtyCells.span(of: holding).map {
+            " in columns \($0.columns.lowerBound)-\($0.columns.upperBound), rows \($0.rows.lowerBound)-\($0.rows.upperBound)"
+                + " of \(DirtyCells.columns)x\(DirtyCells.rows)"
+        } ?? ""
+        return "settle hit the \(Self.cap) s cap: \(counted) of \(frames) frames counted; \(holding.count) cells changing after "
+            + "\(Self.cap / 2) s\(place); watching \(focus.map { "\($0.count) cells" } ?? "the whole display"); ignored \(ignored.count)"
+    }
 
     /// What was still moving by itself: the next action's animation, before its own history builds up.
     public var moving: Set<Int> { ignored.union(late.filter { $0.value >= Self.animatedAfter }.keys) }
@@ -154,12 +175,15 @@ public struct Settler: Sendable, Equatable {
     }
 
     public mutating func frame(_ cells: Set<Int>, at t: Double) {
+        frames += 1
         let relevant = focus.map { cells.intersection($0) } ?? cells
         let moving = relevant.intersection(animated)
         ignored.formUnion(moving)
         if t >= Self.cap / 2 { for cell in relevant { late[cell, default: 0] += 1 } }
         let fresh = relevant.subtracting(moving)
         guard !fresh.isEmpty, !(t >= Self.smallAfter && fresh.count <= Self.smallCells) else { return }
+        counted += 1
+        if t >= Self.cap / 2 { holding.formUnion(fresh) }
         changed(at: t)
     }
 
