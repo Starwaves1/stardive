@@ -93,7 +93,9 @@ struct UsageTests {
     }
 
     @Test func theLogIsPrivateAndHoldsNoContent() throws {
-        let log = UsageLog(url: FileManager.default.temporaryDirectory.appending(path: "stardive-usage-\(UUID().uuidString).jsonl"))
+        let url = FileManager.default.temporaryDirectory.appending(path: "stardive-usage-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let log = UsageLog(url: url)
         var meter = UsageMeter()
         let recordMaybe = meter.record(try results()[0], steps: 2, at: Date(timeIntervalSince1970: 1_800_000_000))
         let record = try #require(recordMaybe)
