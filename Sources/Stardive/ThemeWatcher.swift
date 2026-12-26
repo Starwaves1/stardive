@@ -12,6 +12,28 @@ final class ThemeWatcher: ObservableObject {
         didSet { if matchWallpaper != oldValue { refresh(.appearance, force: true) } }
     }
 
+    /// What a display's wallpaper file gave. Grey ones have no color, and are then captured from the screen once.
+    private struct Sample {
+        var color: RGBA?
+        var captured = false
+    }
+
+    private struct SampleKey: Hashable {
+        let display: CGDirectDisplayID
+        let file: WallpaperFile
+
+        @MainActor
+        init?(_ display: CGDirectDisplayID) {
+            guard let screen = NSScreen.screens.first(where: { $0.displayID == display }),
+                  let file = NSWorkspace.shared.desktopImageURL(for: screen).flatMap(WallpaperFile.init) else { return nil }
+            (self.display, self.file) = (display, file)
+        }
+    }
+
+    /// Reading a wallpaper takes ~50 ms on the main thread, so each file is read once.
+    private var samples: [SampleKey: Sample] = [:]
+    /// Beyond this (a folder of rotating pictures) they are dropped and read again as needed.
+    private static let sampleLimit = 64
     private var last: Date?
     private var observers: [NSObjectProtocol] = []
     private var timer: Timer?
@@ -53,13 +75,25 @@ final class ThemeWatcher: ObservableObject {
         let surface = next.surface
         for screen in NSScreen.screens {
             guard let id = screen.displayID else { continue }
-            if let color = Self.wallpaperImage(screen).flatMap({ WallpaperColor.dominant(WallpaperColor.pixels($0)) }) {
+            let key = SampleKey(id)
+            let sample = key.flatMap { samples[$0] } ?? Self.wallpaperImage(screen).map { image in
+                let read = Sample(color: WallpaperColor.dominant(WallpaperColor.pixels(image)))
+                if let key { remember(read, for: key) }
+                return read
+            }
+            if let color = sample?.color {
                 next.accents[id] = Contrast.readable(color, on: surface)
-            } else {
-                Task { await self.captureDesktop(id, surface: surface) }
+            } else if sample?.captured != true {
+                // Without a readable file there is nothing to tell when the picture changes, so that capture isn't kept.
+                Task { await self.captureDesktop(id, surface: surface, key: sample == nil ? nil : key) }
             }
         }
         theme = next
+    }
+
+    private func remember(_ sample: Sample, for key: SampleKey) {
+        if samples.count >= Self.sampleLimit, samples[key] == nil { samples.removeAll() }
+        samples[key] = sample
     }
 
     private static func wallpaperImage(_ screen: NSScreen) -> CGImage? {
@@ -70,7 +104,8 @@ final class ThemeWatcher: ObservableObject {
     }
 
     /// Dynamic wallpapers without a usable file: a 32×20 capture of the desktop picture alone (no windows), in memory.
-    private func captureDesktop(_ id: CGDirectDisplayID, surface: RGBA) async {
+    /// Its color, or that it has none, is kept for `key`; a capture that fails is tried again next time.
+    private func captureDesktop(_ id: CGDirectDisplayID, surface: RGBA, key: SampleKey?) async {
         guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
               let display = content.displays.first(where: { $0.displayID == id }) else { return }
         let wallpaper = content.windows.filter { $0.owningApplication?.bundleIdentifier == "com.apple.dock" && $0.windowLayer < 0 }
@@ -80,8 +115,11 @@ final class ThemeWatcher: ObservableObject {
         config.height = WallpaperColor.thumbnail.height
         config.showsCursor = false
         guard let image = try? await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(display: display, including: wallpaper),
-                                                                       configuration: config),
-              let color = WallpaperColor.dominant(WallpaperColor.pixels(image)) else { return }
+                                                                       configuration: config) else { return }
+        let color = WallpaperColor.dominant(WallpaperColor.pixels(image))
+        // Not if the user switched Space meanwhile: the capture may show another picture.
+        if let key, SampleKey(id) == key { remember(Sample(color: color, captured: true), for: key) }
+        guard let color else { return }
         theme.accents[id] = Contrast.readable(color, on: surface)
     }
 }

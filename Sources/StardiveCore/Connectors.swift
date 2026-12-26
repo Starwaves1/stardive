@@ -49,9 +49,11 @@ public enum ConnectorDiscovery {
         public var connectors: [Connector]
         /// Discovery itself failed (claude missing, no output); the catalog says so.
         public var failed: Bool
+        /// When claude listed them, which may be long before they were read from the cache.
+        public var listed: Date?
 
-        public init(connectors: [Connector], failed: Bool) {
-            (self.connectors, self.failed) = (connectors, failed)
+        public init(connectors: [Connector], failed: Bool, listed: Date? = nil) {
+            (self.connectors, self.failed, self.listed) = (connectors, failed, listed)
         }
     }
 
@@ -74,6 +76,9 @@ public enum ConnectorDiscovery {
         }
     }
 
+    /// `claude mcp list` checks every server's health, so one that hangs would hang it too.
+    public static let listTimeout: TimeInterval = 20
+
     /// `claude mcp list`, run the way Stardive runs claude. Only names and status are kept; nothing is logged.
     public static func claudeList() throws -> String {
         guard let claude = ClaudeCommand.locateClaude() else { throw SessionFactory.Failure.claudeNotFound }
@@ -84,14 +89,43 @@ public enum ConnectorDiscovery {
         let workdir = SessionFactory.workingDirectory
         try FileManager.default.createDirectory(at: workdir, withIntermediateDirectories: true)
         process.currentDirectoryURL = workdir
+        return try output(of: process, within: listTimeout)
+    }
+
+    /// What `process` prints until it exits. Past `limit` it is killed with everything it started, and this throws.
+    static func output(of process: Process, within limit: TimeInterval) throws -> String {
         let out = Pipe()
         process.standardOutput = out
         process.standardError = FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+        let deadline = DispatchTime.now() + limit
         try process.run()
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
+        guard let data = readToEnd(out.fileHandleForReading, by: deadline), exited.wait(timeout: deadline) == .success else {
+            if process.isRunning {
+                let pid = process.processIdentifier
+                for child in Set(ProcessTree.descendants(of: pid) + ProcessTree.group(pid) + [pid]) { kill(child, SIGKILL) }
+            }
+            throw DesktopError("\(process.executableURL?.lastPathComponent ?? "the command") took longer than \(limit) s")
+        }
         return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Nil when the other end is still open at `deadline`. A plain read would wait for as long as any child holds it.
+    private static func readToEnd(_ file: FileHandle, by deadline: DispatchTime) -> Data? {
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 16384)
+        while true {
+            let now = DispatchTime.now()
+            guard now < deadline else { return nil }
+            var waiting = pollfd(fd: file.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            let left = (deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000 + 1
+            guard poll(&waiting, 1, Int32(clamping: left)) > 0 else { continue }
+            let count = read(file.fileDescriptor, &buffer, buffer.count)
+            guard count > 0 else { return data }
+            data.append(contentsOf: buffer[..<count])
+        }
     }
 
     public static func find(_ text: String, in connectors: [Connector]) -> Connector? {
@@ -103,18 +137,43 @@ public enum ConnectorDiscovery {
     }
 
     /// The list, cached (names and status only) for an hour in `cache`.
-    public static func load(cache: URL = StardiveLog.directory.appending(path: "connectors-v2.json"), maxAge: TimeInterval = 3600,
+    public static func load(cache: URL = StardiveLog.directory.appending(path: "connectors-v2.json"), maxAge: TimeInterval = ConnectorRefresh.maxAge,
                             now: Date = Date(), list: () throws -> String) -> Found {
         struct Cached: Codable { var at: Date; var connectors: [Connector] }
         if let data = try? Data(contentsOf: cache), let cached = try? JSONDecoder().decode(Cached.self, from: data),
            now.timeIntervalSince(cached.at) < maxAge {
-            return Found(connectors: cached.connectors, failed: false)
+            return Found(connectors: cached.connectors, failed: false, listed: cached.at)
         }
         guard let text = try? list() else { return Found(connectors: [], failed: true) }
         let fresh = parse(text)
         guard !fresh.isEmpty || text.contains("No MCP servers") else { return Found(connectors: [], failed: true) }
         if let data = try? JSONEncoder().encode(Cached(at: now, connectors: fresh)) { try? data.write(to: cache, options: .atomic) }
-        return Found(connectors: fresh, failed: false)
+        return Found(connectors: fresh, failed: false, listed: now)
+    }
+}
+
+/// When to list the connectors again. Nothing runs on a timer: each moment that needs the list (launch, a hold, a call, a task,
+/// Settings) asks, and claude runs only if the list is old and no run is under way.
+public struct ConnectorRefresh: Sendable {
+    public static let maxAge: TimeInterval = 3600
+    /// After a failure, so holds in a row don't each run a claude that can't answer.
+    public static let retryDelay: TimeInterval = 60
+
+    private var running = false
+    private var due = Date.distantPast
+
+    public init() {}
+
+    /// Whether to list them now; if so, `finish` must follow.
+    public mutating func begin(at now: Date) -> Bool {
+        guard !running, now >= due else { return false }
+        running = true
+        return true
+    }
+
+    public mutating func finish(_ found: ConnectorDiscovery.Found, at now: Date) {
+        running = false
+        due = found.failed ? now + Self.retryDelay : (found.listed ?? now) + Self.maxAge
     }
 }
 
