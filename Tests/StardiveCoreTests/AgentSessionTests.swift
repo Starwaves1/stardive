@@ -50,6 +50,40 @@ struct AgentSessionTests {
         #expect(throws: AgentSession.SessionError.notRunning) { try s.send("late") }
     }
 
+    /// The lines in `text`, fed `size` bytes at a time.
+    func lines(_ text: String, chunk size: Int) -> [String] {
+        let bytes = Array(text.utf8)
+        var buffer = LineBuffer()
+        return stride(from: 0, to: bytes.count, by: size).flatMap { buffer.append(bytes[$0..<min($0 + size, bytes.count)]) }
+    }
+
+    /// Lines split anywhere (in the middle of a character too), several in one chunk, empty ones, and an unfinished last one, which is dropped.
+    @Test(arguments: 1...20) func linesComeOutWholeHoweverTheyWereSplit(_ size: Int) {
+        #expect(lines("one\n\n\ntwo é🌠\nthree\nhalf", chunk: size) == ["one", "", "", "two é🌠", "three"])
+        #expect(lines("\n", chunk: size) == [""])
+        #expect(lines("half", chunk: size) == [])
+    }
+
+    @Test func aLargeLineInSmallChunksComesOutWhole() {
+        let large = String(repeating: "0123456789abcdef", count: 20_000)
+        #expect(lines("before\n\(large)\nafter\n", chunk: 1000) == ["before", large, "after"])
+    }
+
+    /// Through the pipe, where reads end wherever they end; the line cut short by the exit is dropped.
+    @Test func aLargeLineBetweenSmallOnesIsDelivered() async throws {
+        let rec = Recorder()
+        let s = try session(#"""
+        text() { printf '{"type":"assistant","message":{"content":[{"type":"text","text":"'; cat; printf '"}]}}'; }
+        printf one | text; printf '\n\n'
+        head -c 400000 /dev/zero | tr '\0' x | text; echo
+        printf two | text; echo
+        printf cut | text
+        """#, rec)
+        try s.start()
+        #expect(await eventually { rec.exit != nil })
+        #expect(rec.events == [.text("one"), .text(String(repeating: "x", count: 400_000)), .text("two")])
+    }
+
     @Test func sendWritesStreamJSONToStdin() async throws {
         let rec = Recorder()
         let s = try session(#"""

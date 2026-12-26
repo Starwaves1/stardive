@@ -334,7 +334,6 @@ struct LiveDesktop: Desktop {
 
     private func postClick(at point: CGPoint, button: MouseButton, count: Int, in app: TargetApp, display: UInt32, probe: Duration) async throws -> BackgroundOutcome {
         guard WindowTarget.available, let live = await self.app(at: point), live.pid == app.pid, !Self.isFilePanel(live) else { return .skipped }
-        let (down, up, cgButton) = Self.events(button)
         let frame = CGDisplayBounds(display)
         let target = DirtyCells.cell(at: CGPoint(x: point.x - frame.minX, y: point.y - frame.minY), source: frame.size)
         return try await changes.probe(display: display, focus: Self.cells(of: live.bounds, on: display), target: target, within: probe) {
@@ -1317,6 +1316,11 @@ enum WindowAX {
         let modifiers: Int
     }
 
+    private static let menuItemAttributes = [
+        kAXRoleAttribute, kAXEnabledAttribute, kAXMenuItemCmdCharAttribute, kAXMenuItemCmdVirtualKeyAttribute,
+        kAXMenuItemCmdModifiersAttribute, kAXChildrenAttribute,
+    ]
+
     /// The first enabled menu item, anywhere in `pid`'s menu bar (submenus included), whose shortcut matches.
     static func menuItem(pid: pid_t, where matches: (Shortcut) -> Bool) -> AXUIElement? {
         // On the system-wide element this sets every element's timeout: a hung app costs half a second, not six.
@@ -1324,19 +1328,20 @@ enum WindowAX {
         guard let bar = value(AXUIElementCreateApplication(pid), kAXMenuBarAttribute) else { return nil }
         // Breadth-first, bounded: a History or Bookmarks menu can hold thousands of items.
         var queue: [(AXUIElement, Int)] = children(bar as! AXUIElement).map { ($0, 0) }
-        var visited = 0
-        while !queue.isEmpty, visited < 3000 {
-            let (element, depth) = queue.removeFirst()
-            visited += 1
-            if role(element) == kAXMenuItemRole as String,
-               value(element, kAXEnabledAttribute) as? Bool != false,
-               value(element, kAXMenuItemCmdCharAttribute) != nil || value(element, kAXMenuItemCmdVirtualKeyAttribute) != nil {
-                let shortcut = Shortcut(cmdChar: value(element, kAXMenuItemCmdCharAttribute) as? String,
-                                        virtualKey: value(element, kAXMenuItemCmdVirtualKeyAttribute) as? Int,
-                                        modifiers: value(element, kAXMenuItemCmdModifiersAttribute) as? Int ?? 0)
+        var next = 0
+        while next < queue.count, next < 3000 {
+            let (element, depth) = queue[next]
+            next += 1
+            let item = values(element, menuItemAttributes)
+            let cmdChar = item[kAXMenuItemCmdCharAttribute], virtualKey = item[kAXMenuItemCmdVirtualKeyAttribute]
+            if item[kAXRoleAttribute] as? String == kAXMenuItemRole as String,
+               item[kAXEnabledAttribute] as? Bool != false,
+               cmdChar != nil || virtualKey != nil {
+                let shortcut = Shortcut(cmdChar: cmdChar as? String, virtualKey: virtualKey as? Int,
+                                        modifiers: item[kAXMenuItemCmdModifiersAttribute] as? Int ?? 0)
                 if matches(shortcut) { return element }
             }
-            if depth < 4 { queue += children(element).map { ($0, depth + 1) } }
+            if depth < 4 { queue += (item[kAXChildrenAttribute] as? [AXUIElement] ?? []).map { ($0, depth + 1) } }
         }
         return nil
     }
@@ -1394,6 +1399,22 @@ enum WindowAX {
     private static func value(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
         var result: CFTypeRef?
         return AXUIElementCopyAttributeValue(element, attribute as CFString, &result) == .success ? result : nil
+    }
+
+    /// What `value` gives for each of `attributes`, in one message to the app instead of one each.
+    private static func values(_ element: AXUIElement, _ attributes: [String]) -> [String: CFTypeRef] {
+        var copied: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, attributes as CFArray, [], &copied) == .success,
+              let slots = copied as? [CFTypeRef], slots.count == attributes.count else {
+            return attributes.reduce(into: [:]) { $0[$1] = value(element, $1) }
+        }
+        return zip(attributes, slots).reduce(into: [:]) { if !isMissing($1.1) { $0[$1.0] = $1.1 } }
+    }
+
+    /// Whether a slot of a multiple-attribute read stands for an attribute the element couldn't give: null, or the error wrapped in an AXValue.
+    private static func isMissing(_ slot: CFTypeRef) -> Bool {
+        let type = CFGetTypeID(slot)
+        return type == CFNullGetTypeID() || type == AXValueGetTypeID() && AXValueGetType(slot as! AXValue) == .axError
     }
 }
 
