@@ -57,8 +57,8 @@ type into the wrong field, or misread the screen. Watch it while it works, and k
 
 4. Open TextEdit with a blank document. Hold right Option, say "type hello world", and let go.
 
-Build files go to `~/.local/share/stardive/build`. The debug log, `~/.local/share/stardive/stardive.log`, never
-records your speech or the text Claude types.
+Build files go to `~/.local/share/stardive/build`, in one folder per checkout. Set `STARDIVE_BUILD_DIR` to use another
+folder. The debug log, `~/.local/share/stardive/stardive.log`, never records your speech or the text Claude types.
 
 ### Permissions
 
@@ -262,11 +262,13 @@ input across monitors, which is new. Each task uses your subscription's usage, a
 ## Development
 
 ```sh
+scripts/build.sh    # debug build
 scripts/test.sh     # unit tests, with the Command Line Tools' Swift Testing
 scripts/spike.sh    # Sonnet against the fake TextEdit screens; clicks and captures nothing real
 ```
 
-`scripts/test.sh` passes extra arguments to `swift test`.
+`scripts/build.sh` and `scripts/test.sh` pass extra arguments to `swift build` and `swift test`. Use `scripts/build.sh`
+rather than a bare `swift build`. These three scripts share one build cache, and different flags recompile everything.
 
 ## License
 
