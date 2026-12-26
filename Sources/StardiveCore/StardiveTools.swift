@@ -10,7 +10,7 @@ public struct ToolOutput: Sendable, Equatable {
     }
 }
 
-/// The MCP tool surface: argument validation, pixel→point mapping, and a fresh screenshot after every action.
+/// The MCP tool surface: argument validation, pixel→point mapping, and a fresh screenshot after every action but `say`.
 public struct StardiveTools: Sendable {
     let desktop: any Desktop
     let overlay: any Overlay
@@ -172,10 +172,12 @@ public struct StardiveTools: Sendable {
                 let outcome = await desktop.settle(display: display.id, focus: await settleFocus(on: display.id))
                 settled = outcome
                 summary += ", " + Settler.describe(outcome)
-            } else if ["draw_shape", "draw_text", "say", "clear_drawings"].contains(name) {
+            } else if ["draw_shape", "draw_text", "clear_drawings"].contains(name) {
                 try await Task.sleep(for: settle)
             }
             if name != "screenshot" { log(Self.withoutTitles(summary, of: name)) }
+            // Screenshots leave the bubble out, so there is nothing new to show Claude.
+            if name == "say" { return ToolOutput(content: [.object(["type": "text", "text": .string("\(summary).")])], isError: false) }
             let shot = try await desktop.screenshot(display: display.id)
             let g = shot.geometry
             var unsettled = false

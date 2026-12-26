@@ -39,6 +39,21 @@ struct SettleTests {
         #expect(Settler.describe(.settled(after: 0.12, ignored: 4)) == "settled in 120 ms (ignored animation in 4 cells)")
     }
 
+    /// The log line of a settle that gave up says where on the grid it was held up, and leaves out the action's own first change.
+    @Test func aCappedSettleSaysWhatHeldItUp() {
+        let video = DirtyCells.cells(in: [CGRect(x: 40, y: 10, width: 4, height: 3)], source: CGSize(width: 64, height: 40))
+        let caret: Set<Int> = [cell(5, 5)]
+        var s = Settler(before: [caret, caret, caret], focus: Set(0..<2560).subtracting([cell(63, 39)]))
+        s.frame(Set(0..<200), at: 0.05)
+        for t in stride(from: 0.1, to: 1.5, by: 0.05) { s.frame(video, at: t) }
+        s.frame(caret, at: 1.46)
+        s.frame([cell(63, 39)], at: 1.47)
+        #expect(s.outcome(at: 1.5) == .stillChanging(ignored: 1))
+        #expect(s.capReport == "settle hit the 1.5 s cap: 29 of 31 frames counted; 12 cells changing after 0.75 s in columns 40-43, "
+            + "rows 10-12 of 64x40; watching 2559 cells; ignored 1")
+        #expect(Settler().capReport.contains("0 cells changing after 0.75 s; watching the whole display"))
+    }
+
     /// A blinking caret and a spinner kept changing before the action; only the dialog the action opened counts.
     @Test func animationThatWasAlreadyRunningIsIgnored() {
         let caret: Set<Int> = [cell(10, 10)]

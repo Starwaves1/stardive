@@ -1426,6 +1426,8 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
 
     private let lock = NSLock()
     private let stardivePID: pid_t?
+    /// The Stardive app, once found. It outlives this watcher, so it is never looked up again.
+    private var stardive: SCRunningApplication?
     private let queue = DispatchQueue(label: "stardive.settle")
     private var capture: SCStream?
     private var display: UInt32?
@@ -1496,10 +1498,12 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
         while true {
             let outcome = lock.withLock { settler?.outcome(at: Date().timeIntervalSince(start)) ?? .waiting }
             if outcome != .waiting {
-                lock.withLock {
+                let ended = lock.withLock { () -> Settler? in
+                    defer { settler = nil }
                     if let settler { history.settled(settler, outcome, at: Date()) }
-                    settler = nil
+                    return settler
                 }
+                if case .stillChanging = outcome, let ended { StardiveLog.shared.write("mcp", ended.capReport) }
                 stopWhenIdle()
                 return outcome
             }
@@ -1551,7 +1555,7 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let matching: [SCDisplay] = content.displays.filter { (candidate: SCDisplay) -> Bool in candidate.displayID == wanted }
         guard let target = matching.first else { throw DesktopError("no display \(wanted)") }
-        let stardive = content.applications.filter { $0.processID == stardivePID }
+        let stardive = await stardiveApp(in: content)
         let config = SCStreamConfiguration()
         config.width = DirtyCells.columns * DirtyCells.pixels
         config.height = DirtyCells.rows * DirtyCells.pixels
@@ -1559,7 +1563,7 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
         config.queueDepth = 3
         config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
         config.showsCursor = false
-        let stream = SCStream(filter: SCContentFilter(display: target, excludingApplications: stardive, exceptingWindows: []),
+        let stream = SCStream(filter: SCContentFilter(display: target, excludingApplications: stardive.map { [$0] } ?? [], exceptingWindows: []),
                               configuration: config, delegate: nil)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         lock.withLock {
@@ -1577,6 +1581,21 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
             }
             throw error
         }
+    }
+
+    /// The Stardive app, left out of the stream so its pointer's stardust isn't taken for an action's effect. An action
+    /// starts watching before the pointer shows, and with no window on screen Stardive isn't in `content`: only then is it
+    /// looked up among all windows, which is slow (about 0.5 s, against 20 ms).
+    private func stardiveApp(in content: SCShareableContent) async -> SCRunningApplication? {
+        guard let stardivePID else { return nil }
+        if let known = lock.withLock({ stardive }) { return known }
+        var found = content.applications.first { $0.processID == stardivePID }
+        if found == nil {
+            let all = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            found = all?.applications.first { $0.processID == stardivePID }
+        }
+        lock.withLock { stardive = found }
+        return found
     }
 
     private func stopWhenIdle() {

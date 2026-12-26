@@ -957,9 +957,10 @@ final class Controller: ObservableObject {
     }
 
     private func expireQuietSession() {
-        conductor.secureInput(IsSecureEventInputEnabled(), pointer: NSEvent.globalPointer, at: Date())
-        conductor.checkStall(pointer: NSEvent.globalPointer, at: Date())
-        let expired = conductor.expireIfQuiet(at: Date())
+        // On a copy: any write to `conductor` redraws the panel, and most ticks change nothing.
+        var next = conductor
+        let expired = next.tick(secureInput: IsSecureEventInputEnabled(), pointer: NSEvent.globalPointer, at: Date())
+        if next != conductor { conductor = next }
         guard expired else { return }
         closeSession(because: "The task ended after a quiet spell.")
         agentStatus = .ready
