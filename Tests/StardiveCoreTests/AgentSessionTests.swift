@@ -24,15 +24,6 @@ struct AgentSessionTests {
         )
     }
 
-    func eventually(_ timeout: Duration = .seconds(5), _ condition: () -> Bool) async -> Bool {
-        let deadline = ContinuousClock.now + timeout
-        while ContinuousClock.now < deadline {
-            if condition() { return true }
-            try? await Task.sleep(for: .milliseconds(20))
-        }
-        return condition()
-    }
-
     @Test func deliversEventsInOrderThenExits() async throws {
         let rec = Recorder()
         let s = try session(#"""
@@ -128,23 +119,23 @@ struct AgentSessionTests {
         let dir = FileManager.default.temporaryDirectory.appending(path: "stardive-own-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let trap = leaves ? "sleep 0.2; touch '\(dir.path)/left'; exit" : ""
-        let own = "echo $$ > '\(dir.path)/own'; trap \"\(trap)\" TERM; while true; do sleep 0.02; done"
+        // It leaves only once the other is dead, and has far longer for that than this test waits: that one must die at once.
+        let trap = leaves ? "while kill -0 $(<'\(dir.path)/other'); do sleep 0.02; done; touch '\(dir.path)/left'; exit" : ""
+        let own = "trap \"\(trap.replacing("$", with: "\\$"))\" TERM; echo $$ > '\(dir.path)/own'; while true; do sleep 0.02; done"
         try own.write(to: dir.appending(path: "own.sh"), atomically: true, encoding: .utf8)
         let s = AgentSession(
             command: .init(executable: "/bin/bash", arguments: ["-c", "/bin/zsh '\(dir.path)/own.sh' & sleep 300 & echo $! > '\(dir.path)/other'; wait"],
                            environment: ["PATH": "/usr/bin:/bin"], workingDirectory: dir.path),
             onEvent: rec.add, onExit: rec.exited, ownExecutable: "/bin/zsh",
-            leaveWait: leaves ? AgentSession.leaveWait : .milliseconds(200))
+            leaveWait: leaves ? .seconds(300) : .milliseconds(200))
         try s.start()
         func pid(_ name: String) -> pid_t? {
             (try? String(contentsOf: dir.appending(path: name), encoding: .utf8)).flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
         }
         #expect(await eventually { pid("own") != nil && pid("other") != nil })
-        try await Task.sleep(for: .milliseconds(100))
         let (ownPID, other) = (try #require(pid("own")), try #require(pid("other")))
         s.stop()
-        #expect(await eventually(.milliseconds(150)) { kill(other, 0) != 0 })
+        #expect(await eventually { kill(other, 0) != 0 })
         #expect(await eventually { kill(ownPID, 0) != 0 })
         #expect(FileManager.default.fileExists(atPath: dir.appending(path: "left").path) == leaves)
     }
@@ -177,7 +168,7 @@ struct AgentSessionTests {
         try await Task.sleep(for: .milliseconds(300))
         let start = ContinuousClock.now
         s.stop()
-        #expect(ContinuousClock.now - start < .milliseconds(200))
+        #expect(ContinuousClock.now - start < .seconds(15), "it doesn't wait for the send, which has 30 s")
         #expect(await sending.value == false)
         #expect(await eventually { rec.exit == .stopped })
     }

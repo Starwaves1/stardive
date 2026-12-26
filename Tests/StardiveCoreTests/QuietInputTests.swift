@@ -464,7 +464,7 @@ struct TargetWindowTests {
     let desktop = RecordingDesktop()
     let overlay = RecordingOverlay()
     let sink = LogSink()
-    let quiet = QuietInput()
+    var quiet = QuietInput()
     /// Claude's Safari on the DELL (display 2); the user's own app (pid 99) is frontmost on the built-in display.
     let safari = TargetApp(pid: 41, bundleID: "com.apple.Safari", window: 7, bounds: CGRect(x: -1900, y: -100, width: 1200, height: 800))
 
@@ -638,11 +638,7 @@ struct TargetWindowTests {
     @Test func aHoldMidTypingStillStopsBackgroundTyping() async {
         let n = await clickIntoSafari()
         let overlay = overlay
-        await desktop.onType { typed in
-            guard typed == 1 else { return }
-            await overlay.pause(true)
-            Task { try? await Task.sleep(for: .milliseconds(40)); await overlay.pause(false) }
-        }
+        await desktop.onType { typed in if typed == 1 { await overlay.pause(looks: 2) } }
         let out = await tools.call("type", ["text": .string(String(repeating: "y", count: 30))])
         #expect(out.isError)
         #expect(text(out).contains("Typed up to 12 of 30 characters before the user started talking"))
@@ -796,7 +792,7 @@ struct TargetWindowTests {
         await desktop.onType { typed in if typed == 2 { await overlay.pause(true) } }
         let tools = tools
         let call = Task { [url] in await tools.call("type", ["text": .string(url), "foreground": .bool(true)]) }
-        while await desktop.loans.isEmpty { try? await Task.sleep(for: .milliseconds(2)) }
+        #expect(await eventually { await !desktop.loans.isEmpty })
         #expect(await overlay.paused)
         #expect(await desktop.front == 99)
         await overlay.pause(false)
@@ -920,11 +916,7 @@ struct TargetWindowTests {
     @Test func theRestOfAnInterruptedAddressIsAddedNotReplaced() async {
         let n = await press(openLocation, "cmd+l", in: zen)
         let overlay = overlay
-        await desktop.onType { typed in
-            guard typed == 1 else { return }
-            await overlay.pause(true)
-            Task { try? await Task.sleep(for: .milliseconds(40)); await overlay.pause(false) }
-        }
+        await desktop.onType { typed in if typed == 1 { await overlay.pause(looks: 2) } }
         #expect(await tools.call("type", ["text": "example.com/abc"]).isError)
         #expect(!(await tools.call("type", ["text": "abc"]).isError))
         #expect(await actions(after: n) == [
@@ -1156,12 +1148,22 @@ struct TargetWindowTests {
     var newTarget: TargetWindow { TargetWindow(newWindow, in: [DisplayToolTests.main, DisplayToolTests.left]) }
 
     /// Before, ⌘N left the target on the old document: the next typing raised it again and went into it.
-    @Test(arguments: [0, 120]) func typingAfterANewWindowGoesIntoItNotTheOldOne(_ appearsAfter: Int) async throws {
+    @Test(arguments: [0, 5]) func typingAfterANewWindowGoesIntoItNotTheOldOne(_ looks: Int) async throws {
+        var slow = self
+        slow.quiet = QuietInput(windowWait: .seconds(30))  // A loaded machine may take seconds over a few looks.
+        try await slow.typesIntoTheNewWindow(shownAfter: looks)
+    }
+
+    @Test func aNewWindowGets400MillisecondsToShow() {
+        #expect(QuietInput.windowWait == .milliseconds(400))
+    }
+
+    private func typesIntoTheNewWindow(shownAfter looks: Int) async throws {
         let n = await clickIntoSafari()
         await desktop.set(keyWindow: 7, of: 41)
         let new = try KeyCombo.parse("cmd+n")
         await desktop.set(menu: [new])
-        await desktop.set(opens: newWindow, on: new, after: .milliseconds(appearsAfter))
+        await desktop.set(opens: newWindow, on: new, afterLooks: looks)
         #expect(text(await tools.call("key", ["combo": "cmd+n"])).hasPrefix("key cmd+n (ax-menu)"))
         #expect(quiet.target == newTarget)
         #expect(quiet.target?.displayID == 1)

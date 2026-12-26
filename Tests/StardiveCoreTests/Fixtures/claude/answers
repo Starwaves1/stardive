@@ -1,0 +1,2 @@
+#!/bin/sh
+echo '{"type":"result","result":"{\"decision\": \"session\", \"confidence\": 0.9, \"quote\": \"this session\"}"}'

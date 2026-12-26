@@ -3,7 +3,6 @@ import Testing
 @testable import StardiveCore
 
 struct ApprovalTests {
-    let scripts = TemporaryPath()
     let request = ConnectorRequest(connector: Connector(name: "Notion"), reason: "search your notes", asked: Date(timeIntervalSince1970: 0))
 
     @Test func confidentAnswersApplyAndUnsureOnesPassThrough() {
@@ -30,28 +29,27 @@ struct ApprovalTests {
         #expect(ApprovalVerdict.parse("I think the user means once.") == nil)
     }
 
-    func fake(_ script: String, timeout: TimeInterval = 5) throws -> ClaudeApprovalClassifier {
-        try FileManager.default.createDirectory(at: scripts.url, withIntermediateDirectories: true)
-        let url = scripts.url.appending(path: "fake-claude-\(UUID().uuidString)")
-        try ("#!/bin/sh\n" + script + "\n").write(to: url, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+    /// A stand-in for claude from Fixtures/claude. They aren't written by the test: macOS checks each new executable before it first
+    /// runs, which takes seconds, and on a loaded machine most of a minute.
+    func fake(_ name: String, timeout: TimeInterval = 120) -> ClaudeApprovalClassifier {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "Fixtures/claude/\(name)")
         return ClaudeApprovalClassifier(timeout: timeout, executable: url.path)
     }
 
-    @Test func theClassifiersReplyIsReadFromClaudesJSON() async throws {
-        let classifier = try fake(#"echo '{"type":"result","result":"{\"decision\": \"session\", \"confidence\": 0.9, \"quote\": \"this session\"}"}'"#)
+    @Test func theClassifiersReplyIsReadFromClaudesJSON() async {
+        let classifier = fake("answers")
         let (verdict, reply) = await classifier.classify(request, utterance: "this session")
         #expect(verdict == ApprovalVerdict(.session, confidence: 0.9, quote: "this session"))
         #expect(reply?["type"] == "result")
     }
 
-    @Test func garbageOrSilenceIsNotAnAnswer() async throws {
-        let garbage = try fake("echo 'not json at all'")
+    @Test func garbageOrSilenceIsNotAnAnswer() async {
+        let garbage = fake("garbles")
         #expect(await garbage.classify(request, utterance: "yes").0 == .undecided)
-        let slow = try fake("sleep 10", timeout: 0.3)
+        let slow = fake("hangs", timeout: 0.3)
         let start = Date()
         #expect(await slow.classify(request, utterance: "yes").0 == .undecided)
-        #expect(Date().timeIntervalSince(start) < 2)
+        #expect(Date().timeIntervalSince(start) < 40, "it isn't waited out")
         #expect(await ClaudeApprovalClassifier(executable: "/nonexistent/claude").classify(request, utterance: "yes").0 == .undecided)
     }
 

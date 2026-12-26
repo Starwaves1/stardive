@@ -367,11 +367,12 @@ public enum FocusLoan {
     }
 
     /// Polls `done` until it is true, at most `wait`; a cancelled task gets one look.
-    public static func holds(within wait: Duration, poll: Duration, _ done: () -> Bool) async -> Bool {
-        let deadline = ContinuousClock.now + wait
+    public static func holds(within wait: Duration, poll: Duration, clock: some Clock<Duration> = ContinuousClock(),
+                             _ done: () -> Bool) async -> Bool {
+        let deadline = clock.now.advanced(by: wait)
         while !done() {
-            guard ContinuousClock.now < deadline, !Task.isCancelled else { return false }
-            try? await Task.sleep(for: poll)
+            guard clock.now < deadline, !Task.isCancelled else { return false }
+            try? await clock.sleep(for: poll)
         }
         return true
     }

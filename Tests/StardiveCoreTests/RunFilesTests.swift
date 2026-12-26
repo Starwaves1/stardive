@@ -33,8 +33,7 @@ struct RunFilesTests {
                                                                  environment: [:], workingDirectory: "/tmp"),
                                    onEvent: { _ in }, onExit: SessionFactory.cleaningUp(written, with: files) { _ in ended.value = true })
         try session.start()
-        for _ in 0..<100 where !ended.value { try await Task.sleep(for: .milliseconds(20)) }
-        #expect(ended.value)
+        #expect(await eventually { ended.value })
         #expect(written.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
     }
 

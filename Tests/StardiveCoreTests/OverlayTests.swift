@@ -14,11 +14,17 @@ actor RecordingOverlay: Overlay {
     var calling = false
     var endedCall: String?
     var asking = false
+    /// How often input has asked whether it may go on.
+    private(set) var looks = 0
+    /// The looks after which the user's voice hold ends, and whether a request waits for the user then.
+    private var holdEnds: (after: Int, asking: Bool)?
     /// Claude's pointer: every cursor request, in order.
     var cursor: [OverlayRequest] = []
 
     func failing(_ message: String) { failure = message }
     func pause(_ on: Bool) { paused = on }
+    /// The user holds the talk key until input has found it held `count` times.
+    func pause(looks count: Int, thenAsk: Bool = false) { (paused, holdEnds) = (true, (looks + count, thenAsk)) }
     func heard(host: String) { hosts.insert(host) }
     func end() { live = false }
     func startCall() { calling = true }
@@ -26,6 +32,10 @@ actor RecordingOverlay: Overlay {
 
     func send(_ request: OverlayRequest) throws -> OverlayReply {
         if let failure { throw DesktopError(failure) }
+        if case .inputGate = request {
+            if let end = holdEnds, looks >= end.after { (paused, asking, holdEnds) = (false, end.asking, nil) }
+            looks += 1
+        }
         switch request {
         case .inputGate, .saidHost, .step, .requestConnector, .requestClaudeCode, .endCall: break
         case .cursorMove, .cursorHide: cursor.append(request)
@@ -164,7 +174,7 @@ struct DrawingToolTests {
         await overlay.pause(true)
         let tools = StardiveTools(desktop: desktop, overlay: overlay, settle: .zero, gatePoll: .milliseconds(5), seen: .testing, log: sink.write)
         let call = Task { await tools.call("click", ["x": 10, "y": 10]) }
-        try? await Task.sleep(for: .milliseconds(80))
+        #expect(await eventually { await overlay.looks >= 3 })
         #expect(await desktop.actions.isEmpty)
         await overlay.pause(false)
         #expect(await !call.value.isError)
@@ -179,7 +189,7 @@ struct DrawingToolTests {
         #expect(await !tools.call("screenshot", [:]).isError)
         #expect(await !tools.call("draw_text", ["x": 1, "y": 1, "text": "a"]).isError)
         let call = Task { await tools.call("type", ["text": "hi"]) }
-        try? await Task.sleep(for: .milliseconds(60))
+        #expect(await eventually { await overlay.looks >= 3 })
         #expect(await desktop.actions.isEmpty)
         await overlay.pause(false)
         #expect(await !call.value.isError)
