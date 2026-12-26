@@ -71,6 +71,29 @@ struct ThemeTests {
         #expect(!Bubble("x", style: Bubble.Style(color: .red)).style.isPlain)
     }
 
+    @Test func aWallpaperIsTheSameUntilItsFileChanges() throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "stardive-wallpaper-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+        #expect(WallpaperFile(url) == nil)
+        let write = { (text: String, modified: TimeInterval) in
+            try Data(text.utf8).write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: modified)], ofItemAtPath: url.path)
+        }
+        try write("teal", 1000)
+        let first = try #require(WallpaperFile(url))
+        #expect(WallpaperFile(url) == first)
+        try write("grey", 2000)
+        #expect(WallpaperFile(url) != first, "same name and size, saved later")
+        try write("sunset", 1000)
+        #expect(WallpaperFile(url) != first, "same name and date, another size")
+        try write("teal", 1000)
+        #expect(WallpaperFile(url) == first)
+        let link = url.appendingPathExtension("link")
+        defer { try? FileManager.default.removeItem(at: link) }
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: url)
+        #expect(WallpaperFile(link) == first)
+    }
+
     @Test func recomputeOnChangesOrAtMostEveryFiveMinutes() {
         let t0 = Date(timeIntervalSince1970: 0)
         #expect(ThemeRefresh.due(.timer, last: nil, now: t0))

@@ -35,8 +35,80 @@ struct ConnectorTests {
         #expect(!stored.contains("http"))
     }
 
+    @Test func theListIsRefreshedOnlyWhenOldAndOneAtATime() {
+        var refresh = ConnectorRefresh()
+        let begin = { (now: Date) in refresh.begin(at: now) }
+        #expect(begin(t0))
+        #expect(!begin(t0 + 5000), "one is under way")
+        refresh.finish(.init(connectors: [], failed: false, listed: t0), at: t0 + 1)
+        #expect(!begin(t0 + 3599))
+        #expect(begin(t0 + 3600))
+    }
 
+    @Test func aListReadFromTheCacheIsAsOldAsWhenClaudeMadeIt() throws {
+        let cache = FileManager.default.temporaryDirectory.appending(path: "stardive-connectors-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: cache) }
+        _ = ConnectorDiscovery.load(cache: cache, now: t0) { "claude.ai Notion: https://x - ✔ Connected" }
+        let cached = ConnectorDiscovery.load(cache: cache, now: t0 + 3000) { throw DesktopError("the cache is fresh") }
+        var refresh = ConnectorRefresh()
+        let first = refresh.begin(at: t0 + 3000)
+        #expect(first)
+        refresh.finish(cached, at: t0 + 3000)
+        let early = refresh.begin(at: t0 + 3599), due = refresh.begin(at: t0 + 3600)
+        #expect(!early)
+        #expect(due)
+    }
 
+    @Test func aFailedListIsTriedAgainAfterAMinute() {
+        var refresh = ConnectorRefresh()
+        let first = refresh.begin(at: t0)
+        #expect(first)
+        refresh.finish(.init(connectors: [], failed: true), at: t0 + 20)
+        let early = refresh.begin(at: t0 + 79), due = refresh.begin(at: t0 + 80)
+        #expect(!early)
+        #expect(due)
+    }
+
+    func shell(_ script: String) -> Process {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", script]
+        return process
+    }
+
+    /// Off the test pool's threads, which it would hold while it waits.
+    func output(of process: Process, within limit: TimeInterval) async throws -> String {
+        try await withCheckedThrowingContinuation { done in
+            DispatchQueue.global().async { done.resume(with: Result { try ConnectorDiscovery.output(of: process, within: limit) }) }
+        }
+    }
+
+    @Test func aListIsReadWholeWhenClaudeAnswersInTime() async throws {
+        let text = try await output(of: shell("head -c 300000 /dev/zero | tr '\\0' x; sleep 0.1; echo end"), within: 60)
+        #expect(text.count == 300_004)
+        #expect(text.hasSuffix("xend\n"))
+    }
+
+    /// The child holds the pipe open too, so killing only the shell would leave the read waiting on it.
+    @Test func aHungListIsKilledWithItsChildrenAndFails() async throws {
+        let pidFile = FileManager.default.temporaryDirectory.appending(path: "stardive-hung-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: pidFile) }
+        let process = shell("sleep 300 & echo $! > '\(pidFile.path)'; echo partial; wait")
+        let began = Date()
+        await #expect(throws: DesktopError.self) { try await output(of: process, within: 2) }
+        #expect(Date().timeIntervalSince(began) < 60)
+        process.waitUntilExit()
+        #expect(process.terminationReason == .uncaughtSignal)
+        let child = try #require(pid_t(try String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        let gone = Date() + 30
+        while kill(child, 0) == 0, Date() < gone { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(kill(child, 0) != 0)
+    }
+
+    /// Its output is complete, but it never exits.
+    @Test func aListThatClosesItsOutputAndHangsFailsToo() async {
+        await #expect(throws: DesktopError.self) { try await output(of: shell("exec >&-; sleep 300"), within: 1) }
+    }
 
     @Test func aRequestIsAnsweredOnceOrExpiresAsNo() throws {
         let notion = Connector(name: "Notion")

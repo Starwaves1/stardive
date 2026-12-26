@@ -32,7 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.onNeedsAttention = { [weak self] in self?.showPanel() }
         controller.onTaskStarted = { [weak self] in self?.showPanel() }
         settingsWindow = SettingsWindow { [controller, theme] in AnyView(SettingsView(controller: controller!, theme: theme)) }
-        controller.onOpenSettings = { [weak self] in self?.settingsWindow.show() }
+        controller.onOpenSettings = { [weak self] in self?.showSettings() }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.menu = makeMenu()
@@ -67,6 +67,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showPanel() {
         controller.refreshPermissions()
         panel.orderFrontRegardless()
+    }
+
+    private func showSettings() {
+        controller.refreshConnectors()
+        settingsWindow.show()
     }
 
     private func updateIcon(_ status: Controller.Status) {
@@ -117,7 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuShow() { showPanel() }
     @objc private func menuStop() { controller.stop() }
     @objc private func menuEndCall() { controller.endCallFromMenu() }
-    @objc private func menuSettings() { settingsWindow.show() }
+    @objc private func menuSettings() { showSettings() }
     @objc private func menuMemory() {
         controller.showMemory()
         showPanel()

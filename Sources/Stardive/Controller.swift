@@ -79,7 +79,7 @@ final class Controller: ObservableObject {
     /// The user's claude.ai connectors, from `claude mcp list` (cached an hour), and those granted for this task.
     @Published private(set) var found = ConnectorDiscovery.Found(connectors: [], failed: false)
     var connectors: [Connector] { found.connectors }
-    private var connectorRetry: Task<Void, Never>?
+    private var connectorRefresh = ConnectorRefresh()
     /// Tool names sessions have seen, for the catalog's "good for" lines (names only, kept for this run).
     private var seenTools: [String] = []
     private let resolver = ServerResolver()
@@ -189,9 +189,6 @@ final class Controller: ObservableObject {
         apply(settings)
         refreshUsage()
         refreshConnectors()
-        Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshConnectors() }
-        }
         keys.start()
         drawings.listen()
         expiryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -242,21 +239,16 @@ final class Controller: ObservableObject {
         NSWorkspace.shared.open(memory.root)
     }
 
+    /// Lists the connectors again if the list is old. A task that starts meanwhile goes ahead with the list there is.
     func refreshConnectors() {
+        guard connectorRefresh.begin(at: Date()) else { return }
         Task {
             let fresh = await Task.detached { [resolver] in
                 resolver.addingLocalServers(to: ConnectorDiscovery.load { try ConnectorDiscovery.claudeList() })
             }.value
-            connectorRetry?.cancel()
-            connectorRetry = nil
+            connectorRefresh.finish(fresh, at: Date())
             if !fresh.failed || connectors.isEmpty { found = fresh }
-            guard fresh.failed else { return }
-            log("connectors not refreshed; keeping \(connectors.count) and trying again in 60 s")
-            connectorRetry = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(60))
-                guard !Task.isCancelled else { return }
-                self?.refreshConnectors()
-            }
+            if fresh.failed { log("connectors not refreshed; keeping \(connectors.count) until they're next needed") }
         }
     }
 
@@ -486,6 +478,7 @@ final class Controller: ObservableObject {
             dropHold("call starting")
         }
         disarmHold()
+        refreshConnectors()
         conductor.startCall()
         call = .connecting
         callSpeech.resolved()
@@ -634,6 +627,8 @@ final class Controller: ObservableObject {
             onNeedsAttention()
             return
         }
+        // Now, so the list is usually fresh by the time the words start a task.
+        refreshConnectors()
         let began = Date()
         defer {
             let ms = Int(Date().timeIntervalSince(began) * 1000)
@@ -828,6 +823,7 @@ final class Controller: ObservableObject {
     /// `resume`: continue that claude conversation with the current grants (claude can't add servers mid-session, but a
     /// resumed one keeps its context). If the resume dies before claude starts, `fallback` starts a fresh one instead.
     private func startSession(with text: String, resume: String? = nil, fallback: String? = nil) {
+        refreshConnectors()
         session?.stop()
         mcpPID = nil
         warnedFastFallback = false
