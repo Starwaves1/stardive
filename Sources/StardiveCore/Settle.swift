@@ -94,9 +94,7 @@ public struct BackgroundProbe: Sendable, Equatable {
     /// `before`: the dirty cells of each idle frame before the input. `target`: the clicked cell; nil for a scroll,
     /// where any fresh cell counts.
     public init(before: [Set<Int>] = [], focus: Set<Int>? = nil, target: Int? = nil) {
-        var counts: [Int: Int] = [:]
-        for frame in before { for cell in frame { counts[cell, default: 0] += 1 } }
-        animated = Set(counts.filter { $0.value >= Settler.animatedAfter }.keys)
+        animated = Settler.animation(in: before)
         self.focus = focus
         self.target = target
     }
@@ -173,10 +171,15 @@ public struct Settler: Sendable, Equatable {
 
     /// `before`: the dirty cells of each frame in the moments before the action. `focus`: the front window's cells.
     public init(before: [Set<Int>] = [], focus: Set<Int>? = nil) {
-        var counts: [Int: Int] = [:]
-        for frame in before { for cell in frame { counts[cell, default: 0] += 1 } }
-        animated = Set(counts.filter { $0.value >= Self.animatedAfter }.keys)
+        animated = Self.animation(in: before)
         self.focus = focus
+    }
+
+    /// The cells that kept changing over `frames`.
+    fileprivate static func animation(in frames: [Set<Int>]) -> Set<Int> {
+        var counts: [Int: Int] = [:]
+        for frame in frames { for cell in frame { counts[cell, default: 0] += 1 } }
+        return Set(counts.filter { $0.value >= animatedAfter }.keys)
     }
 
     private mutating func changed(at t: Double) {
@@ -214,8 +217,85 @@ public struct Settler: Sendable, Equatable {
         }
     }
 
-    private static func note(_ ignored: Int) -> String {
+    fileprivate static func note(_ ignored: Int) -> String {
         ignored > 0 ? " (ignored animation in \(ignored) cell\(ignored == 1 ? "" : "s"))" : ""
+    }
+}
+
+/// When a wait for something slow is over: once the screen has changed and then stood still for `quiet`, else at `cap`.
+/// Until something changes it never ends early, so a load that hasn't begun gets the whole wait. Times are seconds since
+/// the wait began. Animation from before the wait doesn't count, as in `Settler`.
+public struct AdaptiveWaiter: Sendable, Equatable {
+    /// Longer than `Settler.quiet`: a page pauses between its stages.
+    public static let quiet = 0.3
+    /// The quiet needed while only `Settler.smallCells` or fewer cells have changed at a time. That may be a caret the
+    /// animation history was too cold to know, and this outlasts its half-second between blinks, so it never ends a wait.
+    public static let smallQuiet = 0.7
+
+    public enum Outcome: Sendable, Equatable {
+        case waiting
+        case settled(after: Double, ignored: Int)
+        case unchanged(after: Double, ignored: Int)
+        case stillChanging(after: Double, ignored: Int)
+        /// The change stream couldn't start; the whole wait happened.
+        case unavailable(String)
+    }
+
+    private let cap: Double
+    private let quiet: Double
+    private let minimum: Double
+    private let animated: Set<Int>
+    private let focus: Set<Int>?
+    private var lastChange = 0.0
+    /// Something other than animation changed since the wait began.
+    public private(set) var sawChange = false
+    private var sawLargeChange = false
+    private var ignored = Set<Int>()
+    /// How many frames changed each cell at the end of the wait, over as long as `Settler` looks at.
+    private var late: [Int: Int] = [:]
+
+    /// What was still moving by itself: the next action's animation, before its own history builds up.
+    public var moving: Set<Int> { ignored.union(late.filter { $0.value >= Settler.animatedAfter }.keys) }
+
+    /// `cap`: the longest wait, 0.1 to 10 s. `before`: the dirty cells of each frame in the moments before the wait.
+    /// `focus`: the cells of the window being waited on.
+    public init(cap: Double, quiet: Double = Self.quiet, minimum: Double = Settler.minimum, before: [Set<Int>] = [], focus: Set<Int>? = nil) {
+        self.cap = min(max(cap, 0.1), 10)
+        self.quiet = quiet
+        self.minimum = minimum
+        animated = Settler.animation(in: before)
+        self.focus = focus
+    }
+
+    public mutating func frame(_ cells: Set<Int>, at t: Double) {
+        let relevant = focus.map { cells.intersection($0) } ?? cells
+        let moving = relevant.intersection(animated)
+        ignored.formUnion(moving)
+        if t >= cap - Settler.cap / 2 { for cell in relevant { late[cell, default: 0] += 1 } }
+        let fresh = relevant.subtracting(moving)
+        guard !fresh.isEmpty else { return }
+        sawChange = true
+        if fresh.count > Settler.smallCells { sawLargeChange = true }
+        lastChange = max(lastChange, t)
+    }
+
+    public func outcome(at t: Double) -> Outcome {
+        let settled = max(minimum, lastChange + (sawLargeChange ? quiet : max(quiet, Self.smallQuiet)))
+        // A look that comes late must not report a wait longer than `cap`.
+        if sawChange, settled <= cap, t >= settled { return .settled(after: settled, ignored: ignored.count) }
+        guard t >= cap else { return .waiting }
+        return sawChange ? .stillChanging(after: cap, ignored: ignored.count) : .unchanged(after: cap, ignored: ignored.count)
+    }
+
+    public static func describe(_ outcome: Outcome) -> String {
+        func ms(_ seconds: Double) -> Int { Int((seconds * 1000).rounded()) }
+        return switch outcome {
+        case .settled(let after, let ignored): "changed and settled in \(ms(after)) ms" + Settler.note(ignored)
+        case .unchanged(let after, let ignored): "no change in \(ms(after)) ms" + Settler.note(ignored)
+        case .stillChanging(let after, let ignored): "still changing after \(ms(after)) ms" + Settler.note(ignored)
+        case .unavailable: "waited it all (screen-change signal unavailable)"
+        case .waiting: "waiting"
+        }
     }
 }
 
@@ -256,8 +336,19 @@ public struct AnimationHistory: Sendable {
     /// A settle ended. What it gave up on was still moving, so it counts as animation from the start. A screen that went
     /// still leaves nothing: a page that only took long to paint would hide the next action's changes.
     public mutating func settled(_ settler: Settler, _ outcome: Settler.Outcome, at now: Date) {
-        guard case .stillChanging = outcome, !settler.moving.isEmpty else { return }
-        for _ in 0..<Settler.animatedAfter { record(settler.moving, at: now) }
+        guard case .stillChanging = outcome else { return }
+        carryOver(settler.moving, at: now)
+    }
+
+    /// The same for a wait.
+    public mutating func settled(_ waiter: AdaptiveWaiter, _ outcome: AdaptiveWaiter.Outcome, at now: Date) {
+        guard case .stillChanging = outcome else { return }
+        carryOver(waiter.moving, at: now)
+    }
+
+    private mutating func carryOver(_ moving: Set<Int>, at now: Date) {
+        guard !moving.isEmpty else { return }
+        for _ in 0..<Settler.animatedAfter { record(moving, at: now) }
     }
 
     public mutating func clear() { (frames, frozenAt) = ([], nil) }
