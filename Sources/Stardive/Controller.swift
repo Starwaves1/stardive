@@ -86,6 +86,7 @@ final class Controller: ObservableObject {
     private let approvals: any ApprovalClassifier = ClaudeApprovalClassifier()
     /// claude's id for the running conversation, for --resume.
     private var sessionID: String?
+    private static let pruning = DispatchQueue(label: "dev.stardive.transcripts", qos: .utility)
     /// What to send in a fresh session if a resume fails before claude starts.
     private var resumeFallback: String?
     var grants: Grants { conductor.grants }
@@ -186,6 +187,7 @@ final class Controller: ObservableObject {
 
     func start() {
         RunFiles().sweep()
+        pruneTranscripts()
         apply(settings)
         refreshUsage()
         refreshConnectors()
@@ -345,6 +347,18 @@ final class Controller: ObservableObject {
         drawings.hideCursor()
         InputReset.releaseHeld()
         InputReset.endWakes()
+        pruneTranscripts()
+    }
+
+    /// Deletes old sessions' transcripts off the main thread. The time and the session to spare are taken now, so
+    /// a session that starts or changes while this waits its turn is never old enough to delete.
+    private func pruneTranscripts() {
+        guard TranscriptPruner.isEnabled() else { return }
+        let (now, current) = (Date(), sessionID)
+        Self.pruning.async {
+            guard let line = TranscriptPruner().prune(protecting: current, now: now).line else { return }
+            StardiveLog.shared.write("app", line)
+        }
     }
 
     /// Opus Fast runs at standard speed when claude turns fast mode off (most often: Extra Usage is off in the user's account).
