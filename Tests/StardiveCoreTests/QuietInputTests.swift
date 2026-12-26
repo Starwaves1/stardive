@@ -14,6 +14,7 @@ extension QuietInput.Timing {
 }
 
 /// Clicks and scrolls take the quietest route that works and borrow the user's pointer only when an app ignores the rest.
+@Suite(.deadlockLimit)
 struct QuietInputTests {
     let desktop = RecordingDesktop()
     let overlay = RecordingOverlay()

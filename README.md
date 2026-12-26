@@ -57,7 +57,7 @@ type into the wrong field, or misread the screen. Watch it while it works, and k
 
 4. Open TextEdit with a blank document. Hold right Option, say "type hello world", and let go.
 
-Build files go to `~/.local/share/stardive/build`. The debug log, `~/.local/share/stardive/stardive.log`, never
+Build files go to `.build` in the repo. The debug log, `~/.local/share/stardive/stardive.log`, never
 records your speech or the text Claude types.
 
 ### Permissions
@@ -266,7 +266,20 @@ scripts/test.sh     # unit tests, with the Command Line Tools' Swift Testing
 scripts/spike.sh    # Sonnet against the fake TextEdit screens; clicks and captures nothing real
 ```
 
-`scripts/test.sh` passes extra arguments to `swift test`.
+`scripts/test.sh` builds only the tests and `StardiveCore`; `--all-targets` builds the app too. It passes extra
+arguments to `swift test`. If the build fails or times out, no tests run.
+
+| Variable | Default | What it sets |
+| --- | --- | --- |
+| `STARDIVE_BUILD_DIR` | `.build` | Where build files go. Each checkout has its own, so builds don't wait for each other. |
+| `STARDIVE_MODULE_CACHE` | `~/.local/share/stardive/module-cache` | Compiled system modules, shared by all checkouts. Safe to delete. |
+| `STARDIVE_JOBS` | `4` | Parallel compile jobs. |
+| `STARDIVE_MIN_FREE_MB` | `1024` | Free disk space needed to start a build. |
+| `STARDIVE_TEST_TIMEOUT` | `180` | Seconds a test run may take in `test.sh`. |
+| `STARDIVE_BUILD_TIMEOUT` | `900` | Seconds the build before it may take. |
+| `STARDIVE_SIGN_TIMEOUT` | `30` | Seconds `bundle.sh` waits for `codesign`, which can hang on a Keychain dialog. |
+
+`0` turns off a time limit or the disk check.
 
 ## License
 

@@ -4,6 +4,7 @@ import Testing
 @testable import StardiveCore
 
 /// Gated tools wait out the user's voice hold and refuse while a request waits for the user, including between chunks of a long `type`.
+@Suite(.deadlockLimit)
 struct InputGateTests {
     let desktop = RecordingDesktop()
     let overlay = RecordingOverlay()
@@ -81,7 +82,8 @@ struct InputGateTests {
         let line = String(repeating: "abcdefghij", count: 3)
         let out = await tools().call("type", ["text": .string(line)])
         #expect(!out.isError)
-        #expect(await typedChunks() == [String(line.prefix(12)), String(line.dropFirst(12).prefix(12)), String(line.suffix(6))])
+        let expected: [String] = [String(line.prefix(12)), String(line.dropFirst(12).prefix(12)), String(line.suffix(6))]
+        #expect(await typedChunks() == expected)
         #expect(await desktop.settleCount == 1)
         #expect(sink.lines.filter { $0.hasPrefix("typed") }.count == 1)
         #expect(sink.lines.contains { $0.hasPrefix("typed 30 characters") })

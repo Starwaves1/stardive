@@ -22,6 +22,7 @@ extension KeyTurn.Timing {
 }
 
 /// The user's window gets the keyboard back after every turn, whatever happened during it.
+@Suite(.deadlockLimit)
 struct KeyTurnTests {
     final class System: TurnSystem, @unchecked Sendable {
         var log: [String] = []
@@ -86,7 +87,9 @@ struct KeyTurnTests {
         system.typesAfter = after
         let given = max(after, 1)
         #expect(try await take() == Turn(given: given, end: .interrupted))
-        #expect(system.log == ["hold", "to claudes"] + Array(repeating: "give", count: given) + ["to user", "release"])
+        let gives: [String] = Array(repeating: "give", count: given)
+        let expected: [String] = ["hold", "to claudes"] + gives + ["to user", "release"]
+        #expect(system.log == expected)
     }
 
     /// A slow switch while the user types would hold the user's keys too long: the user goes first, and Claude tries again.
