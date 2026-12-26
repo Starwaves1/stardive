@@ -162,6 +162,33 @@ struct DirtyCellsTests {
     }
 }
 
+/// How long a background input's effect is waited for. The windows are far longer than a busy Mac's delays.
+struct ProbeWaitTests {
+    @Test func returnsAsSoonAsTheInputLands() async throws {
+        let start = ContinuousClock.now
+        let outcome = try await BackgroundProbe.wait(upTo: .seconds(60)) { ContinuousClock.now - start >= .milliseconds(30) }
+        #expect(outcome == .changed)
+        #expect(ContinuousClock.now - start < .seconds(30))
+    }
+
+    @Test func waitsTheWholeWindowWhenNothingLands() async throws {
+        let start = ContinuousClock.now
+        #expect(try await BackgroundProbe.wait(upTo: .milliseconds(100)) { false } == .unchanged)
+        #expect(ContinuousClock.now - start >= .milliseconds(100))
+    }
+
+    /// An input that landed while it was being posted counts, however short the window.
+    @Test func whatAlreadyLandedNeedsNoWait() async throws {
+        #expect(try await BackgroundProbe.wait(upTo: .zero) { true } == .changed)
+    }
+
+    @Test func stopsWhenCancelled() async {
+        let wait = Task { try await BackgroundProbe.wait(upTo: .seconds(60)) { false } }
+        wait.cancel()
+        await #expect(throws: CancellationError.self) { try await wait.value }
+    }
+}
+
 struct AnimationHistoryTests {
     let t0 = Date(timeIntervalSince1970: 0)
 

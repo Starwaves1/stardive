@@ -110,6 +110,16 @@ public struct BackgroundProbe: Sendable, Equatable {
         guard let target else { return !fresh.isEmpty }
         return fresh.count >= Self.spread || fresh.contains { DirtyCells.near($0, target, radius: Self.radius) }
     }
+
+    /// Waits until `landed`, for `window` at most.
+    public static func wait(upTo window: Duration, until landed: () -> Bool) async throws -> BackgroundOutcome {
+        let deadline = ContinuousClock.now + window
+        while !landed() {
+            guard ContinuousClock.now < deadline else { return .unchanged }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        return .changed
+    }
 }
 
 /// When the screen has settled after an action: no new change for `quiet`, at least `minimum` after the action,
