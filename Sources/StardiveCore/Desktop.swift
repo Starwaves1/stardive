@@ -36,6 +36,9 @@ public protocol Desktop: Sendable {
     func windows(app: String?) async throws -> [WindowInfo]
     /// Called just before an input on `display`, so its settle can tell what the input changed from what moves by itself.
     func actionWillStart(display: UInt32) async
+    /// An input that began at `start` just ended with no `actionWillStart` before it and no settle to follow, so the next
+    /// action doesn't take what it changed for animation. Never waits.
+    func actionSkippedSettle(since start: Date) async
     /// Waits for the display to stop changing after an action.
     func settle(display: UInt32) async -> Settler.Outcome
     /// The same, counting only changes inside `focus` (global points; nil: the frontmost window), so the user's own work on
@@ -104,6 +107,7 @@ public protocol Desktop: Sendable {
 /// Desktops without quiet routes (fixtures) always borrow the pointer.
 extension Desktop {
     public func actionWillStart(display: UInt32) async {}
+    public func actionSkippedSettle(since start: Date) async {}
     public func settle(display: UInt32, focus: CGRect?) async -> Settler.Outcome { await settle(display: display) }
     public func press(at point: CGPoint) async -> Bool { false }
     public func app(at point: CGPoint) async -> TargetApp? { nil }

@@ -43,6 +43,8 @@ actor RecordingDesktop: Desktop {
         announced.append(actions.count)
         await whileStarting?()
     }
+    var skippedSettles = 0
+    func actionSkippedSettle(since start: Date) { skippedSettles += 1 }
     var settleCount = 0
     func settle(display: UInt32) -> Settler.Outcome {
         settleCount += 1
@@ -311,6 +313,132 @@ struct StardiveToolsTests {
 
     @Test func unknownToolIsAnError() async {
         #expect(await tools.call("rm_rf", [:]).isError)
+    }
+}
+
+/// `screenshot: false` on the steps of a known sequence before its last.
+struct SkipScreenshotTests {
+    let desktop = RecordingDesktop()
+    let sink = LogSink()
+    let overlay = RecordingOverlay()
+    let seen = SeenFrames.testing
+    /// `settle` is long enough that a drawing that waited for it would never get here.
+    var tools: StardiveTools { StardiveTools(desktop: desktop, overlay: overlay, settle: .seconds(600), gatePoll: .milliseconds(5), seen: seen, log: sink.write) }
+
+    static let inputs: [(tool: String, args: [String: JSONValue], action: RecordingDesktop.Action, text: String)] = [
+        ("click", ["x": 640, "y": 400], .click(CGPoint(x: 720, y: 450), .left, 1), "click left at (640, 400) = pt (720, 450) (restore)."),
+        ("type", ["text": "hi"], .type("hi"), "typed 2 characters."),
+        ("key", ["combo": "cmd+s"], .key(KeyCombo(keyCode: 1, flags: .maskCommand)), "key cmd+s."),
+        ("scroll", ["x": 640, "y": 400, "direction": "down", "pixels": 320], .scroll(CGPoint(x: 720, y: 450), 0, -360), "scroll down 320 px at (640, 400) (restore)."),
+        ("drag", ["from_x": 0, "from_y": 0, "to_x": 128, "to_y": 80], .drag(.zero, CGPoint(x: 144, y: 90)), "drag pt (0, 0) → (144, 90) (restore)."),
+    ]
+    static let drawings: [(tool: String, args: [String: JSONValue], text: String)] = [
+        ("draw_shape", ["kind": "rect", "x": 10, "y": 10, "w": 20, "h": 20], "drew rect d1 at (10, 10)."),
+        ("draw_text", ["x": 10, "y": 10, "text": "a"], "wrote text d1 (1 characters) at (10, 10)."),
+        ("clear_drawings", [:], "cleared 0 drawings."),
+    ]
+    static func textOnly(_ text: String) -> ToolOutput {
+        ToolOutput(content: [.object(["type": "text", "text": .string(text)])], isError: false)
+    }
+    static func skipping(_ args: [String: JSONValue]) -> [String: JSONValue] { args.merging(["screenshot": .bool(false)]) { $1 } }
+
+    @Test func onlyTheseToolsOfferIt() {
+        let offering = StardiveTools.definitions.filter { $0["inputSchema"]?["properties"]?["screenshot"]?["type"] == "boolean" }
+        #expect(Set(offering.compactMap { $0["name"]?.string }) == ["click", "type", "key", "scroll", "drag", "draw_shape", "draw_text", "clear_drawings"])
+        #expect(offering.allSatisfy { $0["inputSchema"]?["required"]?.array?.contains("screenshot") == false })
+    }
+
+    @Test(arguments: 0..<5) func anInputRunsAndAnswersInTextAlone(_ i: Int) async {
+        let input = Self.inputs[i]
+        seen.remember(FrameSignature(display: 1, luma: [1]), display: 1)
+        let before = seen.last()
+        await desktop.show(FrameSignature(display: 1, luma: [200]))
+        #expect(await tools.call(input.tool, Self.skipping(input.args)) == Self.textOnly(input.text))
+        #expect(await desktop.actions == [input.action])
+        #expect(await desktop.announced.isEmpty)
+        #expect(await desktop.settleCount == 0)
+        #expect(await desktop.shots.isEmpty)
+        #expect(await desktop.skippedSettles == 1)
+        #expect(seen.last() == before)
+        #expect(sink.lines == [String(input.text.dropLast())])
+    }
+
+    @Test(arguments: 0..<3) func aDrawingAnswersWithoutWaiting(_ i: Int) async {
+        let drawing = Self.drawings[i]
+        #expect(await tools.call(drawing.tool, Self.skipping(drawing.args)) == Self.textOnly(drawing.text))
+        #expect(await overlay.requests.count == 1)
+        #expect(await desktop.shots.isEmpty)
+        #expect(await desktop.skippedSettles == 0)
+        #expect(seen.last() == nil)
+    }
+
+    @Test(arguments: 0..<5) func omittedOrTrueSettlesAndLooks(_ i: Int) async {
+        let input = Self.inputs[i]
+        let omitted = await tools.call(input.tool, input.args)
+        let on = await tools.call(input.tool, input.args.merging(["screenshot": .bool(true)]) { $1 })
+        #expect(omitted == on)
+        #expect(omitted.content.count == 2)
+        #expect(omitted.content.last?["type"] == "image")
+        #expect(omitted.content.first?["text"]?.string?.contains("settled in 120 ms. Screenshot 1280x800 px") == true)
+        #expect(await desktop.announced == [0, 1])
+        #expect(await desktop.settleCount == 2)
+        #expect(await desktop.shots == [1, 1])
+        #expect(await desktop.skippedSettles == 0)
+    }
+
+    @Test func toolsThatDontOfferItStillLook() async {
+        #expect(await tools.call("open_app", ["name": "Notes", "screenshot": .bool(false)]).content.last?["type"] == "image")
+        #expect(await tools.call("screenshot", ["screenshot": .bool(false)]).content.last?["type"] == "image")
+        #expect(await desktop.announced == [0])
+        #expect(await desktop.settleCount == 1)
+    }
+
+    @Test(arguments: 0..<5) func anInputStillWaitsForTheUsersVoice(_ i: Int) async {
+        let input = Self.inputs[i]
+        await overlay.ask()
+        #expect(await tools.call(input.tool, Self.skipping(input.args)).isError)
+        #expect(await desktop.actions.isEmpty)
+        let paused = RecordingOverlay()
+        await paused.pause(true)
+        let waiting = StardiveTools(desktop: desktop, overlay: paused, settle: .zero, gatePoll: .milliseconds(5), pauseLimit: .milliseconds(30), seen: seen, log: sink.write)
+        let out = await waiting.call(input.tool, Self.skipping(input.args))
+        #expect(out.content.first?["text"] == "Error: paused while you talk")
+        #expect(await desktop.actions.isEmpty)
+    }
+
+    /// Typing cut short by the user's voice has already changed the screen.
+    @Test func aFailedInputIsStillReported() async {
+        await desktop.onType { [overlay] _ in await overlay.pause(true) }
+        let tools = StardiveTools(desktop: desktop, overlay: overlay, settle: .zero, gatePoll: .milliseconds(5), pauseLimit: .milliseconds(30), seen: seen, log: sink.write)
+        #expect(await tools.call("type", ["text": "longer than a chunk", "screenshot": .bool(false)]).isError)
+        #expect(await desktop.actions == [.type("longer than ")])
+        #expect(await desktop.skippedSettles == 1)
+    }
+
+    /// Two skipped steps that end where Claude last looked: the last step says so, against the frame Claude really saw.
+    @Test func theLastStepComparesWithWhatClaudeSaw() async {
+        let shown = FrameSignature(display: 1, luma: [1]), between = FrameSignature(display: 1, luma: [200])
+        seen.remember(shown, display: 1)
+        await desktop.show(between)
+        _ = await tools.call("click", ["x": 10, "y": 10, "screenshot": .bool(false)])
+        #expect(await tools.call("click", ["x": 10, "y": 10]).content.last?["type"] == "image")
+        await desktop.show(shown)
+        _ = await tools.call("click", ["x": 10, "y": 10, "screenshot": .bool(false)])
+        await desktop.show(between)
+        #expect(await tools.call("click", ["x": 10, "y": 10]).content.first?["text"]?.string?.contains("Screen unchanged") == true)
+    }
+
+    /// Four shapes, looking once: one wait and one screenshot in place of four.
+    @Test func aBurstOfDrawingsLooksOnce() async {
+        let tools = StardiveTools(desktop: desktop, overlay: overlay, seen: seen, log: sink.write)
+        let shape: [String: JSONValue] = ["kind": "rect", "x": 10, "y": 10, "w": 20, "h": 20]
+        for _ in 0..<3 { _ = await tools.call("draw_shape", Self.skipping(shape)) }
+        #expect(await desktop.shots.isEmpty)
+        let start = ContinuousClock.now
+        #expect(await tools.call("draw_shape", shape).content.last?["type"] == "image")
+        #expect(ContinuousClock.now - start >= .milliseconds(120))
+        #expect(await desktop.shots.count == 1)
+        #expect(await overlay.drawings.count == 4)
     }
 }
 

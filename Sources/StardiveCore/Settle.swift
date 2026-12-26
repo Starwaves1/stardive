@@ -216,12 +216,14 @@ public struct AnimationHistory: Sendable {
     public static let window: TimeInterval = 2
     private var frames: [(at: Date, cells: Set<Int>?)] = []
     private var frozenAt: Date?
+    /// Frames before this are the doing of an action whose settle was skipped.
+    private var ownUntil = Date.distantPast
 
     public init() {}
 
     /// A frame that arrived while nothing was settling.
     public mutating func record(_ cells: Set<Int>?, at now: Date) {
-        guard frozenAt == nil else { return }
+        guard frozenAt == nil, now >= ownUntil else { return }
         frames.append((now, cells))
         frames.removeAll { now.timeIntervalSince($0.at) > Self.window }
     }
@@ -231,6 +233,13 @@ public struct AnimationHistory: Sendable {
     /// An action is about to run.
     public mutating func freeze(at now: Date) { frozenAt = now }
 
+    /// An action that began at `start` ended, and no settle follows. What changed since, and for as long as a settle would
+    /// have watched, is its own doing. Kept, the fade of a clicked field would pass for animation, and hide the typing after it.
+    public mutating func skippedSettle(since start: Date, at now: Date) {
+        frames.removeAll { $0.at >= start }
+        ownUntil = now + Settler.cap
+    }
+
     /// The idle frames before now, or before the action under way, left in place for its settle.
     public func recent(at now: Date) -> [Set<Int>] {
         let end = frozenAt ?? now
@@ -239,7 +248,10 @@ public struct AnimationHistory: Sendable {
 
     /// The idle frames before this action, then a clean slate.
     public mutating func actionStarted(at now: Date) -> [Set<Int>] {
-        defer { clear() }
+        defer {
+            clear()
+            ownUntil = .distantPast
+        }
         return recent(at: now)
     }
 

@@ -29,6 +29,8 @@ struct LiveDesktop: Desktop {
 
     func actionWillStart(display: UInt32) async { await changes.actionWillStart(display: display) }
 
+    func actionSkippedSettle(since start: Date) { changes.actionSkippedSettle(since: start) }
+
     /// The settle grid's cells under `window` on `display`, or nil (everything counts) when it isn't there.
     private static func cells(of window: CGRect?, on display: UInt32) -> Set<Int>? {
         let frame = CGDisplayBounds(display)
@@ -1468,6 +1470,11 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
             if left > 0 { try? await Task.sleep(for: .seconds(left)) }
         }
         lock.withLock { history.freeze(at: Date()) }
+    }
+
+    /// Frames since `start`, and its late effects, belong to an action no settle will follow.
+    func actionSkippedSettle(since start: Date) {
+        lock.withLock { history.skippedSettle(since: start, at: Date()) }
     }
 
     /// Waits for a fresh stream's first frame, which is its baseline and not a change.

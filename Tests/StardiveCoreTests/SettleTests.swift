@@ -178,6 +178,39 @@ struct AnimationHistoryTests {
         #expect(h.recent(at: t0 + 4.2) == [[9]])
     }
 
+    /// Claude clicks a field without settling, and types: the field's fade must not pass for animation and hide the text.
+    @Test func whatASkippedSettleLeftMovingIsNotAnimation() {
+        let caret: Set<Int> = [90], field: Set<Int> = [10, 11, 12]
+        var h = AnimationHistory()
+        for i in 0..<3 { h.record(caret, at: t0 + Double(i) * 0.1) }
+        h.record(field, at: t0 + 0.35)
+        h.skippedSettle(since: t0 + 0.3, at: t0 + 0.4)
+        for i in 0..<8 { h.record(field, at: t0 + 0.41 + Double(i) * 0.03) }
+        #expect(h.recent(at: t0 + 0.7) == [caret, caret, caret])
+        var probe = BackgroundProbe(before: h.recent(at: t0 + 0.7))
+        probe.frame(caret)
+        #expect(!probe.landed)
+        probe.frame([11])
+        #expect(probe.landed)
+        // Even when the settle stream only started, or restarted, meanwhile.
+        h.clear()
+        h.record(field, at: t0 + 0.8)
+        #expect(h.recent(at: t0 + 0.9).isEmpty)
+    }
+
+    /// What moves once a settle would have ended is animation again, and right after a settle that did run.
+    @Test func animationIsLearnedAgainAfterASkippedSettle() {
+        var h = AnimationHistory()
+        h.skippedSettle(since: t0, at: t0 + 0.1)
+        h.record([1], at: t0 + 1.5)
+        h.record([2], at: t0 + 1.7)
+        #expect(h.recent(at: t0 + 1.8) == [[2]])
+        h.skippedSettle(since: t0 + 2, at: t0 + 2.1)
+        _ = h.actionStarted(at: t0 + 2.2)
+        h.record([3], at: t0 + 2.4)
+        #expect(h.recent(at: t0 + 2.5) == [[3]])
+    }
+
     /// A page that painted for a while and then stood still is not animation: the clicks after it still land on it.
     @Test func aSlowPageThatStoppedDoesntBlindTheNextActions() {
         let page: Set<Int> = Set(0..<200)
