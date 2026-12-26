@@ -198,6 +198,7 @@ struct LiveDesktop: Desktop {
             buttons.contains { CGEventSource.buttonState(.hidSystemState, button: $0) }
         }
         try await Self.awaitHisPause()
+        await Self.opening.stop()
         let saved = CGEvent(source: nil)?.location
         let savedApp = Self.focusedPID()
         var failure: Error?
@@ -680,26 +681,30 @@ struct LiveDesktop: Desktop {
     /// needs none.)
     func openApp(_ name: String) async throws {
         if await window(ofApp: name, title: nil, within: .zero) != nil { return }
-        try await openKeepingFocus(["-g", "-a", name], named: name.lowercased(), failure: "no app named \(name)") {
+        try await openKeepingFocus(["-g", "-a", name], named: name.lowercased(), failure: "no app named \(name)") { _ in
             await window(ofApp: name, title: nil, within: .zero) != nil
         }
     }
 
-    /// Runs `open` with `arguments`, then waits for the window of the app it opens (`isShown`), handing focus back if that
-    /// app, which goes by `name`, comes forward meanwhile. What the user types goes straight to the user's app until then.
+    /// The watch over the last app or link opened, which outlives the call that opened it.
+    static let opening = OpeningGuard()
+
+    /// Runs `open` with `arguments`, then waits for the window of the app it opens (`isShown`, given the time so far). If that app,
+    /// which goes by `name`, comes forward meanwhile or shortly after, focus goes back. What the user types goes straight to the
+    /// user's app until then.
     private func openKeepingFocus(_ arguments: [String], named name: String?, failure: String,
-                                  until isShown: () async -> Bool) async throws {
+                                  until isShown: @Sendable (Duration) async -> Bool) async throws {
+        await Self.opening.stop()
         let saved = Self.focusedPID()
         let isRerouted = Self.reroute(around: name.flatMap(Self.runningPID) ?? 0)
-        defer { if isRerouted { HisKeys.shared.endReroute() } }
-        guard try Self.open(arguments) else { throw DesktopError(failure) }
-        try await FocusLoan.watchOpening(from: saved, focused: Self.focusedPID, isOpened: { pid in
+        try await Self.opening.watch(from: saved, focused: { Self.focusedPID() }, isOpened: { pid in
             name.map(Self.names(of: pid).contains) ?? false
-        }, giveBack: { await giveFocusBack(to: saved) }, done: { elapsed in
+        }, giveBack: { await giveFocusBack(to: saved) }, open: {
+            guard try Self.open(arguments) else { throw DesktopError(failure) }
+        }, until: { elapsed in
             if elapsed >= Self.launchWait { return true }
-            guard elapsed >= .milliseconds(800) else { return false }
-            return await isShown()
-        })
+            return await isShown(elapsed)
+        }, end: { if isRerouted { HisKeys.shared.endReroute() } })
     }
 
     /// How long a cold launch gets to show its first window.
@@ -819,9 +824,21 @@ struct LiveDesktop: Desktop {
     /// `open -g`: the URL opens in its app without bringing it forward. A browser may come forward all the same: focus then
     /// goes back to the app the user was in, as for `openApp`.
     func openURL(_ url: URL) async throws {
-        try await openKeepingFocus(["-g", url.absoluteString], named: Self.handlerID(of: url), failure: "could not open url") {
-            await window(forURL: url, within: .zero) != nil
+        let browser = Self.handlerID(of: url)
+        let before = linkWindow(of: browser)
+        try await openKeepingFocus(["-g", url.absoluteString], named: browser, failure: "could not open url") { elapsed in
+            LinkWindow.shows(linkWindow(of: browser), before: before, after: elapsed)
         }
+    }
+
+    /// The frontmost on-screen window of the app with bundle id `browser` (lowercased).
+    private func linkWindow(of browser: String?) -> LinkWindow? {
+        guard let browser else { return nil }
+        for w in Self.windowList() {
+            guard let window = target(w), window.bundleID?.lowercased() == browser else { continue }
+            return LinkWindow(number: window.window, title: w[kCGWindowName as String] as? String)
+        }
+        return nil
     }
 
     private func post(mouse type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int = 1) throws {
