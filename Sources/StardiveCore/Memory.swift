@@ -184,8 +184,16 @@ public struct MemoryStore: Sendable {
         return all.filter { $0.pathExtension == "md" }.sorted { $0.path < $1.path }
     }
 
+    /// The size of every memory file. Runs on each write, so the walk fetches the sizes itself: no sorting, no second look at each file.
     private func totalSize() -> Int {
-        files().reduce(0) { $0 + ((try? FileManager.default.attributesOfItem(atPath: $1.path)[.size] as? Int) ?? 0) }
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .isRegularFileKey]
+        guard let all = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys)) else { return 0 }
+        var total = 0
+        for case let url as URL in all where url.pathExtension == "md" {
+            guard let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true else { continue }
+            total += values.fileSize ?? 0
+        }
+        return total
     }
 
     private func relativePath(_ url: URL) -> String {
