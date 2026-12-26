@@ -6,7 +6,7 @@ struct MemoryTests {
     let store: MemoryStore
 
     init() throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "stardive-memory-\(UUID().uuidString)")
+        let root = testTemp.appending(path: "stardive-memory-\(UUID().uuidString)")
         store = MemoryStore(root: root)
         try store.prepare()
     }
@@ -37,7 +37,7 @@ struct MemoryTests {
         for bad in ["../escape.md", "/etc/passwd", "~/x.md", "people/../../x.md", ".hidden.md", "people/.git/config"] {
             #expect(throws: MemoryError.self, "\(bad)") { try store.write(bad, "x") }
         }
-        let outside = FileManager.default.temporaryDirectory.appending(path: "stardive-outside-\(UUID().uuidString)")
+        let outside = testTemp.appending(path: "stardive-outside-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
         try FileManager.default.createSymbolicLink(at: store.root.appending(path: "people/link"), withDestinationURL: outside)
         #expect(throws: MemoryError.self) { try store.write("people/link/x.md", "x") }
@@ -57,6 +57,20 @@ struct MemoryTests {
         }
         #expect((250...262).contains(full?.0 ?? 0))
         #expect(full?.1.description.contains("memory is full") == true)
+    }
+
+    /// Links to a large file, to a folder, to nothing and to themselves: none crashes the count, and none adds what it points to.
+    @Test func linksCountAsThemselvesTowardTheTotal() throws {
+        let outside = testTemp.appending(path: "stardive-outside-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let large = outside.appending(path: "large.md")
+        try Data(count: MemoryStore.totalLimit).write(to: large)
+        for (name, target) in [("file", large.path), ("folder", outside.path), ("broken", "/nonexistent"), ("loop", "loop.md")] {
+            try FileManager.default.createSymbolicLink(atPath: store.root.appending(path: "people/\(name).md").path, withDestinationPath: target)
+        }
+        try store.write("people/sam.md", "Sam.")
+        try Data(count: MemoryStore.totalLimit).write(to: store.root.appending(path: "people/large.md"))
+        #expect(throws: MemoryError.self) { try store.write("people/sam.md", "Sam is a friend.") }
     }
 
     @Test func secretsAreRefused() throws {

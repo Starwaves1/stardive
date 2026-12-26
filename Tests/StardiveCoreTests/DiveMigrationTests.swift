@@ -4,7 +4,7 @@ import Testing
 
 struct DiveMigrationTests {
     func makeHome() throws -> URL {
-        let home = FileManager.default.temporaryDirectory.appending(path: "stardive-migrate-\(UUID().uuidString)")
+        let home = testTemp.appending(path: "stardive-migrate-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         return home
     }

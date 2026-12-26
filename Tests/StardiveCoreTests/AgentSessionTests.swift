@@ -4,7 +4,6 @@ import Testing
 @testable import StardiveCore
 
 /// Runs AgentSession against small shell scripts standing in for `claude`.
-@Suite(.serialized)
 struct AgentSessionTests {
     final class Recorder: @unchecked Sendable {
         private let lock = NSLock()
@@ -17,7 +16,7 @@ struct AgentSessionTests {
     }
 
     func session(_ script: String, _ rec: Recorder, sendTimeout: Duration = AgentSession.sendTimeout) throws -> AgentSession {
-        let dir = FileManager.default.temporaryDirectory.appending(path: "stardive-tests-\(UUID().uuidString)")
+        let dir = testTemp.appending(path: "stardive-tests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return AgentSession(
             command: .init(executable: "/bin/sh", arguments: ["-c", script], environment: ["PATH": "/usr/bin:/bin"], workingDirectory: dir.path),
@@ -63,7 +62,7 @@ struct AgentSessionTests {
 
     @Test func stopKillsTheWholeProcessGroupAndIsFinal() async throws {
         let rec = Recorder()
-        let pidFile = FileManager.default.temporaryDirectory.appending(path: "stardive-grandchild-\(UUID().uuidString)")
+        let pidFile = testTemp.appending(path: "stardive-grandchild-\(UUID().uuidString)")
         let s = try session("""
         sleep 300 &
         echo $! > '\(pidFile.path)'
@@ -91,7 +90,7 @@ struct AgentSessionTests {
     /// One that won't leave is killed too.
     @Test(arguments: [true, false]) func stopLetsStardivesOwnProcessLeave(_ leaves: Bool) async throws {
         let rec = Recorder()
-        let dir = FileManager.default.temporaryDirectory.appending(path: "stardive-own-\(UUID().uuidString)")
+        let dir = testTemp.appending(path: "stardive-own-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let trap = leaves ? "sleep 0.2; touch '\(dir.path)/left'; exit" : ""
         let own = "echo $$ > '\(dir.path)/own'; trap \"\(trap)\" TERM; while true; do sleep 0.02; done"
@@ -99,7 +98,8 @@ struct AgentSessionTests {
         let s = AgentSession(
             command: .init(executable: "/bin/bash", arguments: ["-c", "/bin/zsh '\(dir.path)/own.sh' & sleep 300 & echo $! > '\(dir.path)/other'; wait"],
                            environment: ["PATH": "/usr/bin:/bin"], workingDirectory: dir.path),
-            onEvent: rec.add, onExit: rec.exited, ownExecutable: "/bin/zsh")
+            onEvent: rec.add, onExit: rec.exited, ownExecutable: "/bin/zsh",
+            leaveWait: leaves ? AgentSession.leaveWait : .milliseconds(500))
         try s.start()
         func pid(_ name: String) -> pid_t? {
             (try? String(contentsOf: dir.appending(path: name), encoding: .utf8)).flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
@@ -118,7 +118,7 @@ struct AgentSessionTests {
     @Test func aMessageLargerThanThePipeWaitsForClaudeToRead() async throws {
         let rec = Recorder()
         let s = try session(#"""
-        sleep 1
+        sleep 0.2
         line=$(head -n 1 | wc -c | tr -d ' ')
         echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"got $line\"}]}}"
         """#, rec)

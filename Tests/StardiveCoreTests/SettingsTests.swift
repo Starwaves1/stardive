@@ -3,7 +3,7 @@ import Testing
 @testable import StardiveCore
 
 struct SettingsTests {
-    let dir = FileManager.default.temporaryDirectory.appending(path: "stardive-settings-\(UUID().uuidString)")
+    let dir = testTemp.appending(path: "stardive-settings-\(UUID().uuidString)")
     var file: SettingsFile { SettingsFile(url: dir.appending(path: "settings.json")) }
     var noLegacy: URL { dir.appending(path: "none.toml") }
 

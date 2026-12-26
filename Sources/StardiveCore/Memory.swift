@@ -184,8 +184,14 @@ public struct MemoryStore: Sendable {
         return all.filter { $0.pathExtension == "md" }.sorted { $0.path < $1.path }
     }
 
+    /// Runs on every write, so the walk brings the sizes along instead of asking for each file again. A link counts as itself, not its target.
     private func totalSize() -> Int {
-        files().reduce(0) { $0 + ((try? FileManager.default.attributesOfItem(atPath: $1.path)[.size] as? Int) ?? 0) }
+        guard let all = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
+        var total = 0
+        for case let url as URL in all where url.pathExtension == "md" {
+            total += (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        }
+        return total
     }
 
     private func relativePath(_ url: URL) -> String {

@@ -6,7 +6,7 @@ import Testing
 
 struct FrameTests {
     func seen() -> SeenFrames {
-        SeenFrames(url: FileManager.default.temporaryDirectory.appending(path: "stardive-seen-\(UUID().uuidString).json"))
+        SeenFrames(url: testTemp.appending(path: "stardive-seen-\(UUID().uuidString).json"))
     }
 
     func frame(_ level: UInt8, display: UInt32 = 1, changing cells: Int = 0, by delta: UInt8 = 0) -> FrameSignature {
@@ -124,7 +124,7 @@ struct FrameTests {
 
 struct SeenFramePrivacyTests {
     @Test func onlyADisplayAndAHashAreWritten() throws {
-        let url = FileManager.default.temporaryDirectory.appending(path: "stardive-seen-\(UUID().uuidString).json")
+        let url = testTemp.appending(path: "stardive-seen-\(UUID().uuidString).json")
         let seen = SeenFrames(url: url)
         let frame = FrameSignature(display: 3, luma: [UInt8](repeating: 77, count: 256 * 160))
         seen.remember(frame, display: 3)

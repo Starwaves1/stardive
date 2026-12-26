@@ -30,7 +30,7 @@ struct ApprovalTests {
     }
 
     func fake(_ script: String, timeout: TimeInterval = 5) throws -> ClaudeApprovalClassifier {
-        let url = FileManager.default.temporaryDirectory.appending(path: "stardive-fake-claude-\(UUID().uuidString)")
+        let url = testTemp.appending(path: "stardive-fake-claude-\(UUID().uuidString)")
         try ("#!/bin/sh\n" + script + "\n").write(to: url, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
         return ClaudeApprovalClassifier(timeout: timeout, executable: url.path)

@@ -23,7 +23,7 @@ struct ConnectorTests {
     }
 
     @Test func theListIsCachedForAnHourWithNamesOnly() throws {
-        let cache = FileManager.default.temporaryDirectory.appending(path: "stardive-connectors-\(UUID().uuidString).json")
+        let cache = testTemp.appending(path: "stardive-connectors-\(UUID().uuidString).json")
         var calls = 0
         let list = { () throws -> String in calls += 1; return try String(contentsOf: Self.list, encoding: .utf8) }
         #expect(ConnectorDiscovery.load(cache: cache, now: t0, list: list).connectors.count == 12)
@@ -142,7 +142,7 @@ struct ConnectorTests {
     }
 
     @Test func alwaysGrantsRoundTripInSettings() throws {
-        let dir = FileManager.default.temporaryDirectory.appending(path: "stardive-settings-\(UUID().uuidString)")
+        let dir = testTemp.appending(path: "stardive-settings-\(UUID().uuidString)")
         let file = SettingsFile(url: dir.appending(path: "settings.json"))
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try Data(#"{"connectors": {"always": ["claude_ai_Gmail"], "future": 1}}"#.utf8).write(to: file.url)
@@ -223,14 +223,14 @@ struct CatalogTests {
         #expect(text.count <= ConnectorCatalog.limit)
         #expect(text.hasSuffix("- … more; ask for one by name\n"))
         #expect(ConnectorCatalog.text(.init(connectors: [], failed: true), always: [], tools: []).contains("Couldn't list the user's connectors"))
-        let failing = ConnectorDiscovery.load(cache: FileManager.default.temporaryDirectory.appending(path: "stardive-c-\(UUID().uuidString)"), list: { throw DesktopError("no claude") })
+        let failing = ConnectorDiscovery.load(cache: testTemp.appending(path: "stardive-c-\(UUID().uuidString)"), list: { throw DesktopError("no claude") })
         #expect(failing.failed)
     }
 
 }
 
 struct ServerResolverTests {
-    let home = FileManager.default.temporaryDirectory.appending(path: "stardive-home-\(UUID().uuidString)")
+    let home = testTemp.appending(path: "stardive-home-\(UUID().uuidString)")
 
     func write(_ path: String, _ json: String) throws {
         let url = home.appending(path: path)

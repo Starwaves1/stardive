@@ -373,7 +373,7 @@ struct FakeDesktopTests {
 }
 
 extension SeenFrames {
-    static var testing: SeenFrames { SeenFrames(url: FileManager.default.temporaryDirectory.appending(path: "stardive-seen-\(UUID().uuidString).json")) }
+    static var testing: SeenFrames { SeenFrames(url: testTemp.appending(path: "stardive-seen-\(UUID().uuidString).json")) }
 }
 
 struct ToolLogTests {
@@ -388,7 +388,7 @@ struct ToolLogTests {
     }
 
     @Test func anEntryIsOneLineWhateverItSays() throws {
-        let url = FileManager.default.temporaryDirectory.appending(path: "stardive-log-\(UUID().uuidString)")
+        let url = testTemp.appending(path: "stardive-log-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: url) }
         let log = StardiveLog(url: url)
         log.write("mcp", "one\ntwo")

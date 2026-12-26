@@ -81,7 +81,7 @@ struct ThemeTests {
 
     @Test func matchWallpaperIsASettingThatDefaultsOn() throws {
         #expect(StardiveSettings().matchWallpaper)
-        let dir = FileManager.default.temporaryDirectory.appending(path: "stardive-settings-\(UUID().uuidString)")
+        let dir = testTemp.appending(path: "stardive-settings-\(UUID().uuidString)")
         let file = SettingsFile(url: dir.appending(path: "settings.json"))
         var s = StardiveSettings()
         s.matchWallpaper = false
