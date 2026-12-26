@@ -1533,8 +1533,7 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
             stopWhenIdle()
         }
         try await action()
-        try await Task.sleep(for: window)
-        return lock.withLock { probing?.landed == true } ? .changed : .unchanged
+        return try await BackgroundProbe.wait(upTo: window) { lock.withLock { probing?.landed == true } }
     }
 
     /// A stream can fail to start once (a display reconfiguring, capture being re-approved); try again before giving up.
