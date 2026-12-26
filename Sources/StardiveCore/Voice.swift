@@ -54,10 +54,9 @@ public struct AudioUser: Sendable, Equatable {
     public var bundleID: String
     public var name: String
     public var input: Bool
-    public var output: Bool
 
-    public init(pid: Int32, bundleID: String, name: String, input: Bool, output: Bool = false) {
-        (self.pid, self.bundleID, self.name, self.input, self.output) = (pid, bundleID, name, input, output)
+    public init(pid: Int32, bundleID: String, name: String, input: Bool) {
+        (self.pid, self.bundleID, self.name, self.input) = (pid, bundleID, name, input)
     }
 
     /// Who this is for `OtherCallWatch`: the bundle id, or the pid for a process without one (else every unbundled

@@ -26,6 +26,7 @@ struct ActTests {
 
     @Test func fixtureProcessesShareOneScreen() async throws {
         let state = FileManager.default.temporaryDirectory.appending(path: "stardive-frame-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: state) }
         let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "../../fixtures/targets").standardized
         let first = try FakeDesktop(path: fixture, actionLog: nil, stateFile: state)
         await first.click(at: CGPoint(x: 152, y: 240), button: .left, count: 1)
@@ -45,6 +46,7 @@ struct ActTests {
 
     @Test func theScriptKitIsInstalledAndPointsAtTheBinary() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "stardive-kit-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
         try ActKit.install(binary: "/Applications/Stardive's Copy/Stardive", root: root)
         let wrapper = try String(contentsOf: root.appending(path: "bin/stardive"), encoding: .utf8)
         #expect(wrapper.contains(#"exec '/Applications/Stardive'\''s Copy/Stardive' "$@""#))

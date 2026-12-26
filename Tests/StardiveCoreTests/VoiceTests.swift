@@ -946,8 +946,8 @@ struct PushToTalkTests {
 struct CallDetectorTests {
     let stardive: Int32 = 7
 
-    func user(_ bundleID: String, input: Bool, output: Bool = false, pid: Int32 = 100) -> AudioUser {
-        AudioUser(pid: pid, bundleID: bundleID, name: bundleID, input: input, output: output)
+    func user(_ bundleID: String, input: Bool, pid: Int32 = 100) -> AudioUser {
+        AudioUser(pid: pid, bundleID: bundleID, name: bundleID, input: input)
     }
 
     @Test func anotherAppOnTheMicIsACall() {
@@ -958,10 +958,10 @@ struct CallDetectorTests {
 
     /// Discord playing a notification, a stream or a video isn't a call; holding the mic is.
     @Test func playingAudioAloneIsNotACall() {
-        #expect(CallDetector.call(among: [user("com.hnc.Discord", input: false, output: true)], stardivePID: stardive) == nil)
-        #expect(CallDetector.call(among: [user("com.apple.avconferenced", input: false, output: true)], stardivePID: stardive) == nil)
-        #expect(CallDetector.call(among: [user("com.google.Chrome.helper", input: false, output: true)], stardivePID: stardive) == nil)
-        #expect(CallDetector.call(among: [user("com.hnc.Discord", input: true, output: true)], stardivePID: stardive)?.bundleID == "com.hnc.Discord")
+        #expect(CallDetector.call(among: [user("com.hnc.Discord", input: false)], stardivePID: stardive) == nil)
+        #expect(CallDetector.call(among: [user("com.apple.avconferenced", input: false)], stardivePID: stardive) == nil)
+        #expect(CallDetector.call(among: [user("com.google.Chrome.helper", input: false)], stardivePID: stardive) == nil)
+        #expect(CallDetector.call(among: [user("com.hnc.Discord", input: true)], stardivePID: stardive)?.bundleID == "com.hnc.Discord")
     }
 
     @Test func stardiveWisprAndSystemListenersAreIgnored() {
@@ -972,8 +972,8 @@ struct CallDetectorTests {
             user("com.apple.replayd", input: true),
             user("com.apple.CoreSpeech", input: true),
             user("com.apple.Siri", input: true),
-            user("app.zen-browser.zen", input: false, output: true),
-            user("com.hnc.Discord", input: false, output: false),
+            user("app.zen-browser.zen", input: false),
+            user("com.hnc.Discord", input: false),
         ]
         #expect(CallDetector.call(among: quiet, stardivePID: stardive) == nil)
         #expect(CallDetector.call(among: [], stardivePID: stardive) == nil)

@@ -32,6 +32,8 @@ public actor FakeDesktop: Desktop {
         }
     }
     private var localIndex = 0
+    /// Each image as already encoded, by file name: the fixture and the size and quality it's encoded at never change.
+    private var encoded: [String: Screenshot] = [:]
 
     /// `path` is a fixture directory holding scenario.json, or a scenario file whose images sit beside it.
     public init(path: URL, actionLog: URL?, stateFile: URL? = nil) throws {
@@ -61,11 +63,18 @@ public actor FakeDesktop: Desktop {
     }
 
     public func screenshot(display: UInt32) throws -> Screenshot {
-        let url = directory.appending(path: scenario.frames[index].image)
+        let name = scenario.frames[index].image
+        let shot = try encoded[name] ?? encode(name)
+        encoded[name] = shot
+        record(["action": "screenshot", "frame": .string(name)])
+        return shot
+    }
+
+    private func encode(_ name: String) throws -> Screenshot {
+        let url = directory.appending(path: name)
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
         else { throw DesktopError("cannot read fixture \(url.lastPathComponent)") }
-        record(["action": "screenshot", "frame": .string(scenario.frames[index].image)])
         return Screenshot(jpeg: try ImageEncoding.jpeg(image, width: geometryValue.imageWidth, height: geometryValue.imageHeight, quality: Screenshot.quality),
                           geometry: geometryValue, signature: FrameSignature(image, display: 1))
     }

@@ -3,8 +3,9 @@ import Foundation
 import Testing
 @testable import StardiveCore
 
-/// Runs AgentSession against small shell scripts standing in for `claude`.
-@Suite(.serialized)
+/// Runs AgentSession against small shell scripts standing in for `claude`. One at a time: all at once, their blocking sends and process
+/// starts hold up the whole run's first half second, and tests elsewhere that watch for something 60 ms long miss it.
+@Suite(.serialized, .deadlockLimit)
 struct AgentSessionTests {
     final class Recorder: @unchecked Sendable {
         private let lock = NSLock()
@@ -17,10 +18,8 @@ struct AgentSessionTests {
     }
 
     func session(_ script: String, _ rec: Recorder, sendTimeout: Duration = AgentSession.sendTimeout) throws -> AgentSession {
-        let dir = FileManager.default.temporaryDirectory.appending(path: "stardive-tests-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return AgentSession(
-            command: .init(executable: "/bin/sh", arguments: ["-c", script], environment: ["PATH": "/usr/bin:/bin"], workingDirectory: dir.path),
+        AgentSession(
+            command: .init(executable: "/bin/sh", arguments: ["-c", script], environment: ["PATH": "/usr/bin:/bin"], workingDirectory: "/tmp"),
             onEvent: rec.add, onExit: rec.exited, sendTimeout: sendTimeout
         )
     }
@@ -40,6 +39,40 @@ struct AgentSessionTests {
         #expect(throws: AgentSession.SessionError.notRunning) { try s.send("late") }
     }
 
+    /// The lines in `text`, fed `size` bytes at a time.
+    func lines(_ text: String, chunk size: Int) -> [String] {
+        let bytes = Array(text.utf8)
+        var buffer = LineBuffer()
+        return stride(from: 0, to: bytes.count, by: size).flatMap { buffer.append(bytes[$0..<min($0 + size, bytes.count)]) }
+    }
+
+    /// Lines split anywhere (in the middle of a character too), several in one chunk, empty ones, and an unfinished last one, which is dropped.
+    @Test(arguments: 1...20) func linesComeOutWholeHoweverTheyWereSplit(_ size: Int) {
+        #expect(lines("one\n\n\ntwo é🌠\nthree\nhalf", chunk: size) == ["one", "", "", "two é🌠", "three"])
+        #expect(lines("\n", chunk: size) == [""])
+        #expect(lines("half", chunk: size) == [])
+    }
+
+    @Test func aLargeLineInSmallChunksComesOutWhole() {
+        let large = String(repeating: "0123456789abcdef", count: 20_000)
+        #expect(lines("before\n\(large)\nafter\n", chunk: 1000) == ["before", large, "after"])
+    }
+
+    /// Through the pipe, where reads end wherever they end; the line cut short by the exit is dropped.
+    @Test func aLargeLineBetweenSmallOnesIsDelivered() async throws {
+        let rec = Recorder()
+        let s = try session(#"""
+        text() { printf '{"type":"assistant","message":{"content":[{"type":"text","text":"'; cat; printf '"}]}}'; }
+        printf one | text; printf '\n\n'
+        head -c 400000 /dev/zero | tr '\0' x | text; echo
+        printf two | text; echo
+        printf cut | text
+        """#, rec)
+        try s.start()
+        #expect(await eventually { rec.exit != nil })
+        #expect(rec.events == [.text("one"), .text(String(repeating: "x", count: 400_000)), .text("two")])
+    }
+
     @Test func sendWritesStreamJSONToStdin() async throws {
         let rec = Recorder()
         let s = try session(#"""
@@ -55,6 +88,7 @@ struct AgentSessionTests {
     @Test func stopKillsTheWholeProcessGroupAndIsFinal() async throws {
         let rec = Recorder()
         let pidFile = FileManager.default.temporaryDirectory.appending(path: "stardive-grandchild-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: pidFile) }
         let s = try session("""
         sleep 300 &
         echo $! > '\(pidFile.path)'
@@ -83,6 +117,7 @@ struct AgentSessionTests {
     @Test(arguments: [true, false]) func stopLetsStardivesOwnProcessLeave(_ leaves: Bool) async throws {
         let rec = Recorder()
         let dir = FileManager.default.temporaryDirectory.appending(path: "stardive-own-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         // It leaves only once the other is dead, and has far longer for that than this test waits: that one must die at once.
         let trap = leaves ? "while kill -0 $(<'\(dir.path)/other'); do sleep 0.02; done; touch '\(dir.path)/left'; exit" : ""
@@ -91,8 +126,8 @@ struct AgentSessionTests {
         let s = AgentSession(
             command: .init(executable: "/bin/bash", arguments: ["-c", "/bin/zsh '\(dir.path)/own.sh' & sleep 300 & echo $! > '\(dir.path)/other'; wait"],
                            environment: ["PATH": "/usr/bin:/bin"], workingDirectory: dir.path),
-            onEvent: rec.add, onExit: rec.exited, leaveWait: leaves ? .seconds(300) : AgentSession.leaveWait,
-            ownExecutable: "/bin/zsh")
+            onEvent: rec.add, onExit: rec.exited, ownExecutable: "/bin/zsh",
+            leaveWait: leaves ? .seconds(300) : .milliseconds(200))
         try s.start()
         func pid(_ name: String) -> pid_t? {
             (try? String(contentsOf: dir.appending(path: name), encoding: .utf8)).flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
@@ -110,7 +145,7 @@ struct AgentSessionTests {
     @Test func aMessageLargerThanThePipeWaitsForClaudeToRead() async throws {
         let rec = Recorder()
         let s = try session(#"""
-        sleep 1
+        sleep 0.2
         line=$(head -n 1 | wc -c | tr -d ' ')
         echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"got $line\"}]}}"
         """#, rec)

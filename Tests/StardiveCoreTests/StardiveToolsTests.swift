@@ -378,10 +378,28 @@ struct FakeDesktopTests {
         #expect(shot.geometry.imageWidth == 1024)
         #expect(shot.jpeg.starts(with: [0xFF, 0xD8]))
     }
+
+    /// Repeat looks at a frame are the same picture as a first look, each still in the action log, and a new frame is never the old picture.
+    @Test func repeatedScreenshotsAreIdenticalAndFollowTheFrame() async throws {
+        let log = FileManager.default.temporaryDirectory.appending(path: "stardive-actions-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: log) }
+        let fake = try FakeDesktop(path: fixture, actionLog: log)
+        let (first, again) = (try await fake.screenshot(display: 1), try await fake.screenshot(display: 1))
+        let fresh = try await FakeDesktop(path: fixture, actionLog: nil).screenshot(display: 1)
+        for shot in [again, fresh] {
+            #expect(shot.jpeg == first.jpeg)
+            #expect(shot.signature == first.signature)
+            #expect(shot.geometry.imageWidth == first.geometry.imageWidth && shot.geometry.imageHeight == first.geometry.imageHeight)
+        }
+        await fake.openApp("textedit")
+        #expect(try await fake.screenshot(display: 1).jpeg != first.jpeg)
+        let entries = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
+        #expect(entries.filter { $0.contains(#""action":"screenshot""#) }.count == 3)
+    }
 }
 
 extension SeenFrames {
-    static var testing: SeenFrames { SeenFrames(url: FileManager.default.temporaryDirectory.appending(path: "stardive-seen-\(UUID().uuidString).json")) }
+    static var testing: SeenFrames { .inMemory() }
 }
 
 struct ToolLogTests {

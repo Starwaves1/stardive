@@ -4,6 +4,7 @@ import Foundation
 /// `stardive run [--fake DIR] [--actions FILE] [--overlay SOCKET] [--followup TEXT --after N] [--results N] [--capture FILE] [--call] TASK`
 /// (`--after 0`: send the follow-up when the first result arrives; `--capture`: append each raw result line to FILE)
 /// Headless: runs one task and prints timestamped events. Used for the fake-screen spike.
+/// A `--fake` run saves no transcript, so it can't be resumed later; one that itself resumes a session still saves.
 enum RunCommand {
     static func run(_ args: [String]) async -> Never {
         var options = SessionOptions()
@@ -40,6 +41,8 @@ enum RunCommand {
             }
             i += 1
         }
+
+        options.savesTranscript = options.fakeFixture == nil || options.resume != nil
 
         let (followupText, followupAt, resultsToWait, fixed, stopDelay, captureFile) = (followup, followupAfter, results, options, stopAfter, capture)
         let start = Date()

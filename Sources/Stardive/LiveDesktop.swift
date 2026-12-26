@@ -334,7 +334,6 @@ struct LiveDesktop: Desktop {
 
     private func postClick(at point: CGPoint, button: MouseButton, count: Int, in app: TargetApp, display: UInt32, probe: Duration) async throws -> BackgroundOutcome {
         guard WindowTarget.available, let live = await self.app(at: point), live.pid == app.pid, !Self.isFilePanel(live) else { return .skipped }
-        let (down, up, cgButton) = Self.events(button)
         let frame = CGDisplayBounds(display)
         let target = DirtyCells.cell(at: CGPoint(x: point.x - frame.minX, y: point.y - frame.minY), source: frame.size)
         return try await changes.probe(display: display, focus: Self.cells(of: live.bounds, on: display), target: target, within: probe) {
@@ -1317,6 +1316,11 @@ enum WindowAX {
         let modifiers: Int
     }
 
+    private static let menuItemAttributes = [
+        kAXRoleAttribute, kAXEnabledAttribute, kAXMenuItemCmdCharAttribute, kAXMenuItemCmdVirtualKeyAttribute,
+        kAXMenuItemCmdModifiersAttribute, kAXChildrenAttribute,
+    ]
+
     /// The first enabled menu item, anywhere in `pid`'s menu bar (submenus included), whose shortcut matches.
     static func menuItem(pid: pid_t, where matches: (Shortcut) -> Bool) -> AXUIElement? {
         // On the system-wide element this sets every element's timeout: a hung app costs half a second, not six.
@@ -1324,19 +1328,20 @@ enum WindowAX {
         guard let bar = value(AXUIElementCreateApplication(pid), kAXMenuBarAttribute) else { return nil }
         // Breadth-first, bounded: a History or Bookmarks menu can hold thousands of items.
         var queue: [(AXUIElement, Int)] = children(bar as! AXUIElement).map { ($0, 0) }
-        var visited = 0
-        while !queue.isEmpty, visited < 3000 {
-            let (element, depth) = queue.removeFirst()
-            visited += 1
-            if role(element) == kAXMenuItemRole as String,
-               value(element, kAXEnabledAttribute) as? Bool != false,
-               value(element, kAXMenuItemCmdCharAttribute) != nil || value(element, kAXMenuItemCmdVirtualKeyAttribute) != nil {
-                let shortcut = Shortcut(cmdChar: value(element, kAXMenuItemCmdCharAttribute) as? String,
-                                        virtualKey: value(element, kAXMenuItemCmdVirtualKeyAttribute) as? Int,
-                                        modifiers: value(element, kAXMenuItemCmdModifiersAttribute) as? Int ?? 0)
+        var next = 0
+        while next < queue.count, next < 3000 {
+            let (element, depth) = queue[next]
+            next += 1
+            let item = values(element, menuItemAttributes)
+            let cmdChar = item[kAXMenuItemCmdCharAttribute], virtualKey = item[kAXMenuItemCmdVirtualKeyAttribute]
+            if item[kAXRoleAttribute] as? String == kAXMenuItemRole as String,
+               item[kAXEnabledAttribute] as? Bool != false,
+               cmdChar != nil || virtualKey != nil {
+                let shortcut = Shortcut(cmdChar: cmdChar as? String, virtualKey: virtualKey as? Int,
+                                        modifiers: item[kAXMenuItemCmdModifiersAttribute] as? Int ?? 0)
                 if matches(shortcut) { return element }
             }
-            if depth < 4 { queue += children(element).map { ($0, depth + 1) } }
+            if depth < 4 { queue += (item[kAXChildrenAttribute] as? [AXUIElement] ?? []).map { ($0, depth + 1) } }
         }
         return nil
     }
@@ -1395,6 +1400,22 @@ enum WindowAX {
         var result: CFTypeRef?
         return AXUIElementCopyAttributeValue(element, attribute as CFString, &result) == .success ? result : nil
     }
+
+    /// What `value` gives for each of `attributes`, in one message to the app instead of one each.
+    private static func values(_ element: AXUIElement, _ attributes: [String]) -> [String: CFTypeRef] {
+        var copied: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, attributes as CFArray, [], &copied) == .success,
+              let slots = copied as? [CFTypeRef], slots.count == attributes.count else {
+            return attributes.reduce(into: [:]) { $0[$1] = value(element, $1) }
+        }
+        return zip(attributes, slots).reduce(into: [:]) { if !isMissing($1.1) { $0[$1.0] = $1.1 } }
+    }
+
+    /// Whether a slot of a multiple-attribute read stands for an attribute the element couldn't give: null, or the error wrapped in an AXValue.
+    private static func isMissing(_ slot: CFTypeRef) -> Bool {
+        let type = CFGetTypeID(slot)
+        return type == CFNullGetTypeID() || type == AXValueGetTypeID() && AXValueGetType(slot as! AXValue) == .axError
+    }
 }
 
 /// Watches one display through a tiny ScreenCaptureKit stream. SCK delivers a `.complete` frame only when something
@@ -1405,6 +1426,8 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
 
     private let lock = NSLock()
     private let stardivePID: pid_t?
+    /// The Stardive app, once found. It outlives this watcher, so it is never looked up again.
+    private var stardive: SCRunningApplication?
     private let queue = DispatchQueue(label: "stardive.settle")
     private var capture: SCStream?
     private var display: UInt32?
@@ -1475,10 +1498,12 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
         while true {
             let outcome = lock.withLock { settler?.outcome(at: Date().timeIntervalSince(start)) ?? .waiting }
             if outcome != .waiting {
-                lock.withLock {
+                let ended = lock.withLock { () -> Settler? in
+                    defer { settler = nil }
                     if let settler { history.settled(settler, outcome, at: Date()) }
-                    settler = nil
+                    return settler
                 }
+                if case .stillChanging = outcome, let ended { StardiveLog.shared.write("mcp", ended.capReport) }
                 stopWhenIdle()
                 return outcome
             }
@@ -1530,7 +1555,7 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let matching: [SCDisplay] = content.displays.filter { (candidate: SCDisplay) -> Bool in candidate.displayID == wanted }
         guard let target = matching.first else { throw DesktopError("no display \(wanted)") }
-        let stardive = content.applications.filter { $0.processID == stardivePID }
+        let stardive = await stardiveApp(in: content)
         let config = SCStreamConfiguration()
         config.width = DirtyCells.columns * DirtyCells.pixels
         config.height = DirtyCells.rows * DirtyCells.pixels
@@ -1538,7 +1563,7 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
         config.queueDepth = 3
         config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
         config.showsCursor = false
-        let stream = SCStream(filter: SCContentFilter(display: target, excludingApplications: stardive, exceptingWindows: []),
+        let stream = SCStream(filter: SCContentFilter(display: target, excludingApplications: stardive.map { [$0] } ?? [], exceptingWindows: []),
                               configuration: config, delegate: nil)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         lock.withLock {
@@ -1556,6 +1581,21 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
             }
             throw error
         }
+    }
+
+    /// The Stardive app, left out of the stream so its pointer's stardust isn't taken for an action's effect. An action
+    /// starts watching before the pointer shows, and with no window on screen Stardive isn't in `content`: only then is it
+    /// looked up among all windows, which is slow (about 0.5 s, against 20 ms).
+    private func stardiveApp(in content: SCShareableContent) async -> SCRunningApplication? {
+        guard let stardivePID else { return nil }
+        if let known = lock.withLock({ stardive }) { return known }
+        var found = content.applications.first { $0.processID == stardivePID }
+        if found == nil {
+            let all = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            found = all?.applications.first { $0.processID == stardivePID }
+        }
+        lock.withLock { stardive = found }
+        return found
     }
 
     private func stopWhenIdle() {

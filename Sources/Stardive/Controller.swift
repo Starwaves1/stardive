@@ -79,13 +79,14 @@ final class Controller: ObservableObject {
     /// The user's claude.ai connectors, from `claude mcp list` (cached an hour), and those granted for this task.
     @Published private(set) var found = ConnectorDiscovery.Found(connectors: [], failed: false)
     var connectors: [Connector] { found.connectors }
-    private var connectorRetry: Task<Void, Never>?
+    private var connectorRefresh = ConnectorRefresh()
     /// Tool names sessions have seen, for the catalog's "good for" lines (names only, kept for this run).
     private var seenTools: [String] = []
     private let resolver = ServerResolver()
     private let approvals: any ApprovalClassifier = ClaudeApprovalClassifier()
     /// claude's id for the running conversation, for --resume.
     private var sessionID: String?
+    private static let pruning = DispatchQueue(label: "dev.stardive.transcripts", qos: .utility)
     /// What to send in a fresh session if a resume fails before claude starts.
     private var resumeFallback: String?
     var grants: Grants { conductor.grants }
@@ -186,12 +187,10 @@ final class Controller: ObservableObject {
 
     func start() {
         RunFiles().sweep()
+        pruneTranscripts()
         apply(settings)
         refreshUsage()
         refreshConnectors()
-        Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshConnectors() }
-        }
         keys.start()
         drawings.listen()
         expiryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -242,21 +241,16 @@ final class Controller: ObservableObject {
         NSWorkspace.shared.open(memory.root)
     }
 
+    /// Lists the connectors again if the list is old. A task that starts meanwhile goes ahead with the list there is.
     func refreshConnectors() {
+        guard connectorRefresh.begin(at: Date()) else { return }
         Task {
             let fresh = await Task.detached { [resolver] in
                 resolver.addingLocalServers(to: ConnectorDiscovery.load { try ConnectorDiscovery.claudeList() })
             }.value
-            connectorRetry?.cancel()
-            connectorRetry = nil
+            connectorRefresh.finish(fresh, at: Date())
             if !fresh.failed || connectors.isEmpty { found = fresh }
-            guard fresh.failed else { return }
-            log("connectors not refreshed; keeping \(connectors.count) and trying again in 60 s")
-            connectorRetry = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(60))
-                guard !Task.isCancelled else { return }
-                self?.refreshConnectors()
-            }
+            if fresh.failed { log("connectors not refreshed; keeping \(connectors.count) until they're next needed") }
         }
     }
 
@@ -353,6 +347,18 @@ final class Controller: ObservableObject {
         drawings.hideCursor()
         InputReset.releaseHeld()
         InputReset.endWakes()
+        pruneTranscripts()
+    }
+
+    /// Deletes old sessions' transcripts off the main thread. The time and the session to spare are taken now, so
+    /// a session that starts or changes while this waits its turn is never old enough to delete.
+    private func pruneTranscripts() {
+        guard TranscriptPruner.isEnabled() else { return }
+        let (now, current) = (Date(), sessionID)
+        Self.pruning.async {
+            guard let line = TranscriptPruner().prune(protecting: current, now: now).line else { return }
+            StardiveLog.shared.write("app", line)
+        }
     }
 
     /// Opus Fast runs at standard speed when claude turns fast mode off (most often: Extra Usage is off in the user's account).
@@ -486,6 +492,7 @@ final class Controller: ObservableObject {
             dropHold("call starting")
         }
         disarmHold()
+        refreshConnectors()
         conductor.startCall()
         call = .connecting
         callSpeech.resolved()
@@ -634,6 +641,8 @@ final class Controller: ObservableObject {
             onNeedsAttention()
             return
         }
+        // Now, so the list is usually fresh by the time the words start a task.
+        refreshConnectors()
         let began = Date()
         defer {
             let ms = Int(Date().timeIntervalSince(began) * 1000)
@@ -828,6 +837,7 @@ final class Controller: ObservableObject {
     /// `resume`: continue that claude conversation with the current grants (claude can't add servers mid-session, but a
     /// resumed one keeps its context). If the resume dies before claude starts, `fallback` starts a fresh one instead.
     private func startSession(with text: String, resume: String? = nil, fallback: String? = nil) {
+        refreshConnectors()
         session?.stop()
         mcpPID = nil
         warnedFastFallback = false
@@ -961,9 +971,10 @@ final class Controller: ObservableObject {
     }
 
     private func expireQuietSession() {
-        conductor.secureInput(IsSecureEventInputEnabled(), pointer: NSEvent.globalPointer, at: Date())
-        conductor.checkStall(pointer: NSEvent.globalPointer, at: Date())
-        let expired = conductor.expireIfQuiet(at: Date())
+        // On a copy: any write to `conductor` redraws the panel, and most ticks change nothing.
+        var next = conductor
+        let expired = next.tick(secureInput: IsSecureEventInputEnabled(), pointer: NSEvent.globalPointer, at: Date())
+        if next != conductor { conductor = next }
         guard expired else { return }
         closeSession(because: "The task ended after a quiet spell.")
         agentStatus = .ready

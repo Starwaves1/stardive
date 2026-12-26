@@ -136,7 +136,12 @@ public enum ClaudeCommand {
 
     /// `socket`: the one Unix socket scripts may reach, Stardive's overlay socket (for `stardive act` steps and replies).
     public static func scriptSettings(socket: String) -> JSONValue {
-        let pipes = ["sh", "bash", "zsh"].flatMap { ["Bash(* | \($0)*)", "Bash(*|\($0)*)"] }
+        let pipes: [String] = ["sh", "bash", "zsh"].flatMap { ["Bash(* | \($0)*)", "Bash(*|\($0)*)"] }
+        // Typed one at a time: inside the literal below, these joins took the compiler seconds.
+        let denyRead: [String] = unreadablePaths + secretPaths
+        let denyWrite: [String] = secretPaths + runLaterPaths
+        let refused: [String] = refusedCommands.map { "Bash(\($0):*)" }
+        let deny: [String] = refused + pipes
         return .object([
             "sandbox": .object([
                 "enabled": .bool(true),
@@ -146,14 +151,14 @@ public enum ClaudeCommand {
                 "network": .object(["allowedDomains": .array([]), "allowUnixSockets": .array([.string(socket)])]),
                 "filesystem": .object([
                     "allowWrite": .array(writablePaths.map(JSONValue.string)),
-                    "denyRead": .array((unreadablePaths + secretPaths).map(JSONValue.string)),
+                    "denyRead": .array(denyRead.map(JSONValue.string)),
                     "allowRead": .array(readableExceptions.map(JSONValue.string)),
-                    "denyWrite": .array((secretPaths + runLaterPaths).map(JSONValue.string)),
+                    "denyWrite": .array(denyWrite.map(JSONValue.string)),
                 ]),
             ]),
             "permissions": .object([
                 "allow": ["Bash"],
-                "deny": .array((refusedCommands.map { "Bash(\($0):*)" } + pipes).map(JSONValue.string)),
+                "deny": .array(deny.map(JSONValue.string)),
             ]),
         ])
     }
@@ -174,10 +179,12 @@ public enum ClaudeCommand {
         return .object(settings)
     }
 
+    /// `savesTranscript`: off only for a session nothing will resume; claude then writes nothing to ~/.claude/projects.
     public static func arguments(mcpExecutable: String, mcpArguments: [String], model: String = "sonnet", fastMode: Bool = false, call: Bool = false,
                                  memoryIndex: String? = nil, scripts: Bool = true, socket: String = OverlaySocket.defaultPath,
                                  connectors: [Connector] = [], hiddenConnectors: [Connector] = [], catalog: String? = nil,
-                                 servers: [String: JSONValue] = [:], resume: String? = nil) -> [String] {
+                                 servers: [String: JSONValue] = [:], resume: String? = nil,
+                                 savesTranscript: Bool = true) -> [String] {
         let mcpConfig: JSONValue = .object([
             "mcpServers": .object([
                 "stardive": .object([
@@ -195,7 +202,7 @@ public enum ClaudeCommand {
         // WebSearch only: its queries go to the search provider. WebFetch would send text to any URL, past open_url's URLGuard.
         let builtIn = scripts ? ["Bash", "WebSearch"] : ["WebSearch"]
         let allowed = ["mcp__stardive"] + builtIn + connectors.map(\.toolPrefix)
-        return mcpScope + (resume.map { ["--resume", $0] } ?? []) + [
+        return mcpScope + (resume.map { ["--resume", $0] } ?? []) + (savesTranscript ? [] : ["--no-session-persistence"]) + [
             "-p",
             "--model", model,
             "--input-format", "stream-json",

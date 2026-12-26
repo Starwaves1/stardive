@@ -90,12 +90,13 @@ public enum StreamJSON {
             }
         case "result":
             let usage: [AgentEvent] = msg["modelUsage"] != nil || msg["model_usage_since_last_result"] != nil ? [.usage(.object(msg))] : []
-            return usage + [.finished(
+            let finished: AgentEvent = .finished(
                 isError: msg["is_error"]?.bool ?? (msg["subtype"]?.string != "success"),
                 result: msg["result"]?.string ?? "",
                 turns: msg["num_turns"]?.int ?? 0,
                 durationMs: msg["duration_ms"]?.int ?? 0
-            )]
+            )
+            return usage + [finished]
         default:
             return []
         }
