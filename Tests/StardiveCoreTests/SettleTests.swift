@@ -127,6 +127,121 @@ struct SettleTests {
     }
 }
 
+/// `wait`: early only once something changed, and never on what was already moving.
+struct AdaptiveWaiterTests {
+    let page: Set<Int> = Set(0..<200)
+    let caret: Set<Int> = [10 * DirtyCells.columns + 10]
+
+    /// What the wait answers when looked at every 15 ms, as the live one is.
+    func end(_ w: AdaptiveWaiter) -> AdaptiveWaiter.Outcome {
+        var t = 0.0
+        while w.outcome(at: t) == .waiting { t += 0.015 }
+        return w.outcome(at: t)
+    }
+
+    func expectSettled(_ w: AdaptiveWaiter, after expected: Double, ignored: Int = 0, _ location: SourceLocation = #_sourceLocation) {
+        guard case .settled(let after, ignored) = end(w) else {
+            Issue.record("expected settled, got \(end(w))", sourceLocation: location)
+            return
+        }
+        #expect(abs(after - expected) < 0.001, sourceLocation: location)
+    }
+
+    @Test func aScreenThatNeverChangesGetsTheWholeWait() {
+        let w = AdaptiveWaiter(cap: 5)
+        #expect(w.outcome(at: 0.5) == .waiting)
+        #expect(w.outcome(at: 4.99) == .waiting)
+        #expect(w.outcome(at: 5) == .unchanged(after: 5, ignored: 0))
+        #expect(!w.sawChange)
+    }
+
+    @Test func aSlowLoadEndsTheWaitThreeHundredMillisecondsAfterItsLastPaint() {
+        var w = AdaptiveWaiter(cap: 10)
+        #expect(w.outcome(at: 1.9) == .waiting)
+        for t in [2.0, 2.1, 2.35] { w.frame(page, at: t) }
+        #expect(w.outcome(at: 2.6) == .waiting)
+        expectSettled(w, after: 2.65)
+    }
+
+    /// Its stages come 250 ms apart: a settle would have ended between them.
+    @Test func aPageThatPaintsInStagesIsWaitedOut() {
+        var w = AdaptiveWaiter(cap: 10)
+        for t in [1.0, 1.25, 1.5] {
+            #expect(w.outcome(at: t) == .waiting)
+            w.frame(page, at: t)
+        }
+        expectSettled(w, after: 1.8)
+    }
+
+    @Test func whatWasAlreadyMovingNeverEndsTheWait() {
+        let spinner: Set<Int> = Set(300..<320)
+        var w = AdaptiveWaiter(cap: 3, before: [spinner, spinner, spinner])
+        for t in stride(from: 0.1, through: 1, by: 0.1) { w.frame(spinner, at: t) }
+        #expect(end(w) == .unchanged(after: 3, ignored: 20))
+
+        w.frame(page.union(spinner), at: 1.5)
+        w.frame(spinner, at: 1.7)
+        expectSettled(w, after: 1.8, ignored: 20)
+    }
+
+    /// The stream just started, so nothing says the caret was blinking all along.
+    @Test func aCaretNobodyKnewAboutDoesntEndTheWait() {
+        var w = AdaptiveWaiter(cap: 5)
+        for t in stride(from: 0.2, through: 5, by: 0.53) {
+            #expect(w.outcome(at: t) == .waiting)
+            w.frame(caret, at: t)
+        }
+        #expect(end(w) == .stillChanging(after: 5, ignored: 0))
+    }
+
+    /// A word that appears and stays, such as "Saved".
+    @Test func aSmallChangeThatStaysEndsTheWaitALittleLater() {
+        var w = AdaptiveWaiter(cap: 5)
+        w.frame([1, 2], at: 1)
+        expectSettled(w, after: 1.7)
+    }
+
+    @Test func aScreenThatKeepsChangingStopsAtTheCap() {
+        var w = AdaptiveWaiter(cap: 2)
+        w.frame(page, at: 0.2)
+        for t in stride(from: 0.4, through: 2, by: 0.1) { w.frame([500, 501, 502, 503], at: t) }
+        #expect(end(w) == .stillChanging(after: 2, ignored: 0))
+        #expect(w.moving == [500, 501, 502, 503])
+    }
+
+    @Test func changesOutsideTheWindowDontCount() {
+        let window = DirtyCells.cells(in: [CGRect(x: 0, y: 0, width: 32, height: 40)], source: CGSize(width: 64, height: 40))
+        var w = AdaptiveWaiter(cap: 1, focus: window)
+        w.frame(Set((40..<60).map { 20 * DirtyCells.columns + $0 }), at: 0.2)
+        #expect(end(w) == .unchanged(after: 1, ignored: 0))
+        w.frame(window, at: 0.3)
+        expectSettled(w, after: 0.6)
+    }
+
+    @Test func aWaitShorterThanTheQuietStillEndsAtItsCap() {
+        #expect(end(AdaptiveWaiter(cap: 0.1)) == .unchanged(after: 0.1, ignored: 0))
+        var w = AdaptiveWaiter(cap: 0.2)
+        w.frame(page, at: 0.05)
+        #expect(w.outcome(at: 0.19) == .waiting)
+        #expect(w.outcome(at: 0.2) == .stillChanging(after: 0.2, ignored: 0))
+        // A late look: the quiet passed, but only after the cap.
+        #expect(w.outcome(at: 0.5) == .stillChanging(after: 0.2, ignored: 0))
+    }
+
+    @Test func theCapStaysBetweenATenthOfASecondAndTen() {
+        #expect(AdaptiveWaiter(cap: 60).outcome(at: 10) == .unchanged(after: 10, ignored: 0))
+        #expect(AdaptiveWaiter(cap: 0).outcome(at: 0.05) == .waiting)
+        #expect(AdaptiveWaiter(cap: 0).outcome(at: 0.1) == .unchanged(after: 0.1, ignored: 0))
+    }
+
+    @Test func outcomesReadLikeASettles() {
+        #expect(AdaptiveWaiter.describe(.settled(after: 0.6404, ignored: 1)) == "changed and settled in 640 ms (ignored animation in 1 cell)")
+        #expect(AdaptiveWaiter.describe(.unchanged(after: 5, ignored: 0)) == "no change in 5000 ms")
+        #expect(AdaptiveWaiter.describe(.stillChanging(after: 2, ignored: 4)) == "still changing after 2000 ms (ignored animation in 4 cells)")
+        #expect(AdaptiveWaiter.describe(.unavailable("declined")) == "waited it all (screen-change signal unavailable)")
+    }
+}
+
 /// What each cell's pixels say, whatever part of the screen the stream calls dirty.
 struct DirtyCellsTests {
     static let bytesPerRow = DirtyCells.columns * DirtyCells.pixels * 4
@@ -237,6 +352,25 @@ struct AnimationHistoryTests {
         #expect(!probe.landed)
         probe.frame([20])
         #expect(probe.landed)
+    }
+
+    /// Only a wait that gave up leaves animation behind; a page that finished loading doesn't blind the next action.
+    @Test func aWaitCarriesOverOnlyWhatNeverStopped() {
+        var h = AnimationHistory()
+        var loaded = AdaptiveWaiter(cap: 5)
+        for t in stride(from: 3.0, through: 4.5, by: 0.05) { loaded.frame(Set(0..<200), at: t) }
+        h.settled(loaded, loaded.outcome(at: 4.9), at: t0)
+        #expect(h.recent(at: t0).isEmpty)
+
+        var video = AdaptiveWaiter(cap: 5)
+        for t in stride(from: 0.0, through: 5, by: 0.05) { video.frame([7, 8, 9, 10], at: t) }
+        h.settled(video, video.outcome(at: 4.9), at: t0)
+        #expect(h.recent(at: t0).isEmpty)
+        h.settled(video, video.outcome(at: 5), at: t0)
+        #expect(Set(h.recent(at: t0)) == [[7, 8, 9, 10]])
+        var next = AdaptiveWaiter(cap: 1, before: h.recent(at: t0))
+        next.frame([7, 8, 9, 10], at: 0.2)
+        #expect(!next.sawChange)
     }
 
     @Test func anActionTakesOnlyIdleFramesAndClearsThem() {

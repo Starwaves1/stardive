@@ -41,6 +41,9 @@ public protocol Desktop: Sendable {
     /// The same, counting only changes inside `focus` (global points; nil: the frontmost window), so the user's own work on
     /// the display beside Claude's window never looks like the action still moving.
     func settle(display: UInt32, focus: CGRect?) async -> Settler.Outcome
+    /// Waits until the display has changed inside `focus` (as in `settle`) and then gone quiet, for `limit` at most. Without a
+    /// change signal it waits all of `limit`.
+    func waitForChange(display: UInt32, focus: CGRect?, limit: Duration) async throws -> AdaptiveWaiter.Outcome
     /// Changes a window and returns it as read back afterwards.
     func change(window app: String, title: String?, _ change: WindowChange) async throws -> WindowInfo
     /// Borrows the user's pointer for the click and puts it back where the user left it, activating the clicked window first: an
@@ -105,6 +108,10 @@ public protocol Desktop: Sendable {
 extension Desktop {
     public func actionWillStart(display: UInt32) async {}
     public func settle(display: UInt32, focus: CGRect?) async -> Settler.Outcome { await settle(display: display) }
+    public func waitForChange(display: UInt32, focus: CGRect?, limit: Duration) async throws -> AdaptiveWaiter.Outcome {
+        try await Task.sleep(for: limit)
+        return .unavailable("this desktop has no change signal")
+    }
     public func press(at point: CGPoint) async -> Bool { false }
     public func app(at point: CGPoint) async -> TargetApp? { nil }
     public func wake(_ window: TargetApp) async -> Bool { false }

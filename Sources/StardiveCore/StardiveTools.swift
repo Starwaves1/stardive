@@ -92,8 +92,10 @@ public struct StardiveTools: Sendable {
         tool("open_app", "Open an app by name, e.g. \"TextEdit\", without taking the user's keyboard focus; your typing and keys then go to it.",
              ["name": .object(["type": "string"])], ["name"]),
         tool("open_url", "Open an http(s) URL in the default browser.", ["url": .object(["type": "string"])], ["url"]),
-        tool("wait", "Wait, then take a screenshot. Actions already wait for the screen to settle; use this only for things that load slowly on purpose.",
-             ["ms": .object(["type": "integer", "minimum": 100, "maximum": 10000, "description": "default 500"])], []),
+        tool("wait", "Wait for something slow, then take a screenshot. ms is a maximum: it returns early once the screen changes and goes quiet, and waits all of it if nothing changes. Pass fixed: true to always wait the full ms. Actions already wait for the screen to settle; use this only for things that load slowly on purpose.", [
+            "ms": .object(["type": "integer", "minimum": 100, "maximum": 10000, "description": "the longest to wait; default 500"]),
+            "fixed": .object(["type": "boolean", "description": "true to always wait the full ms instead of returning early when the screen changes and settles"]),
+        ], []),
         tool("draw_shape", "Draw on top of the screen to show the user something. Stays until clear_drawings or the task ends; never blocks clicks. Returns an id.", [
             "display": displayParam,
             "kind": .object(["type": "string", "enum": ["rect", "ellipse", "line", "arrow"]]),
@@ -500,8 +502,12 @@ public struct StardiveTools: Sendable {
             return "cleared \(reply.cleared ?? 0) drawings"
         case "wait":
             let ms = min(max(args["ms"]?.int ?? 500, 100), 10000)
-            try await Task.sleep(for: .milliseconds(ms))
-            return "waited \(ms) ms"
+            if args["fixed"] == .bool(true) {
+                try await Task.sleep(for: .milliseconds(ms))
+                return "waited \(ms) ms"
+            }
+            let outcome = try await desktop.waitForChange(display: display.id, focus: await settleFocus(on: display.id), limit: .milliseconds(ms))
+            return "wait up to \(ms) ms, \(AdaptiveWaiter.describe(outcome))"
         default:
             throw DesktopError("unknown tool \(name)")
         }

@@ -27,6 +27,10 @@ struct LiveDesktop: Desktop {
         await changes.settle(display: display, focus: Self.cells(of: focus ?? Self.frontWindow()?.bounds, on: display))
     }
 
+    func waitForChange(display: UInt32, focus: CGRect?, limit: Duration) async throws -> AdaptiveWaiter.Outcome {
+        try await changes.waitForChange(display: display, focus: Self.cells(of: focus ?? Self.frontWindow()?.bounds, on: display), limit: limit)
+    }
+
     func actionWillStart(display: UInt32) async { await changes.actionWillStart(display: display) }
 
     /// Starts watching the default display before the first action needs it. Without Screen Recording it does nothing, so
@@ -1450,6 +1454,8 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
     /// A background input being checked for an effect; its frames stay out of the animation history.
     private var probing: BackgroundProbe?
     private var started = Date()
+    /// A `wait` under way and when it began; its frames stay out of the animation history, like a settle's.
+    private var waiting: (waiter: AdaptiveWaiter, since: Date)?
     private var lastError: String?
     /// Why the change stream couldn't start, if it couldn't.
     var failure: String? { lock.withLock { lastError } }
@@ -1528,6 +1534,39 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
                 return outcome
             }
             try? await Task.sleep(for: .milliseconds(15))
+        }
+    }
+
+    /// Starting the stream counts toward `limit`.
+    func waitForChange(display id: UInt32, focus: Set<Int>?, limit: Duration) async throws -> AdaptiveWaiter.Outcome {
+        let start = Date()
+        let deadline = ContinuousClock.now + limit
+        do {
+            try await watchRetrying(id)
+        } catch {
+            try Task.checkCancellation()
+            lock.withLock { lastError = "\(error)" }
+            StardiveLog.shared.write("mcp", "settle stream unavailable, waiting in full: \(error)")
+            try await Task.sleep(until: deadline)
+            return .unavailable("\(error)")
+        }
+        lock.withLock {
+            waiting = (AdaptiveWaiter(cap: limit / .seconds(1), before: history.actionStarted(at: start), focus: focus), start)
+        }
+        defer {
+            lock.withLock { waiting = nil }
+            stopWhenIdle()
+        }
+        while true {
+            let outcome = lock.withLock { () -> AdaptiveWaiter.Outcome in
+                guard let waiter = waiting?.waiter else { return .waiting }
+                let now = Date()
+                let outcome = waiter.outcome(at: now.timeIntervalSince(start))
+                history.settled(waiter, outcome, at: now)
+                return outcome
+            }
+            if outcome != .waiting { return outcome }
+            try await Task.sleep(for: .milliseconds(15))
         }
     }
 
@@ -1666,12 +1705,16 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
             }
             let cells = last.withUnsafeBytes { DirtyCells.changed(from: $0, to: frame, bytesPerRow: bytesPerRow) }
             let t = now.timeIntervalSince(started)
+            if let since = waiting?.since { waiting?.waiter.frame(cells, at: now.timeIntervalSince(since)) }
             if probing != nil {
                 probing?.frame(cells)
                 return
             }
-            guard settler != nil else { return history.record(cells, at: now) }
-            settler?.frame(cells, at: t)
+            if settler != nil {
+                settler?.frame(cells, at: t)
+            } else if waiting == nil {
+                history.record(cells, at: now)
+            }
         }
     }
 }
