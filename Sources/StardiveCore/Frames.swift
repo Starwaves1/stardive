@@ -1,6 +1,7 @@
 import CoreGraphics
 import CryptoKit
 import Foundation
+import os
 
 /// A 256×160 grayscale thumbnail of a screenshot: fine enough to see one typed character change at UI text sizes.
 public struct FrameSignature: Sendable, Equatable {
@@ -50,25 +51,46 @@ public struct SeenFrames: Sendable {
         public var digest: String?
     }
 
-    public let url: URL
-
-    public init(url: URL = StardiveLog.directory.appending(path: "seen-frame.json")) {
-        self.url = url
+    private enum Store: Sendable {
+        case file(URL)
+        case memory(OSAllocatedUnfairLock<Seen?>)
     }
 
+    private let store: Store
+
+    public init(url: URL = StardiveLog.directory.appending(path: "seen-frame.json")) {
+        store = .file(url)
+    }
+
+    private init(store: Store) { self.store = store }
+
+    /// Kept in this process only, with nothing on disk. Copies share it, as copies of the file-backed one share their file.
+    public static func inMemory() -> SeenFrames { SeenFrames(store: .memory(OSAllocatedUnfairLock(initialState: nil))) }
+
     public func last() -> Seen? {
-        (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(Seen.self, from: $0) }
+        switch store {
+        case .file(let url): (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(Seen.self, from: $0) }
+        case .memory(let seen): seen.withLock { $0 }
+        }
     }
 
     /// Records what Claude was shown last; its display is the one Claude's coordinates refer to.
     public func remember(_ frame: FrameSignature?, display: UInt32) {
-        guard let data = try? JSONEncoder().encode(Seen(display: display, digest: frame?.digest)) else { return forget() }
-        try? data.write(to: url, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let now = Seen(display: display, digest: frame?.digest)
+        switch store {
+        case .file(let url):
+            guard let data = try? JSONEncoder().encode(now) else { return forget() }
+            try? data.write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        case .memory(let seen): seen.withLock { $0 = now }
+        }
     }
 
     public func forget() {
-        try? FileManager.default.removeItem(at: url)
+        switch store {
+        case .file(let url): try? FileManager.default.removeItem(at: url)
+        case .memory(let seen): seen.withLock { $0 = nil }
+        }
     }
 
     /// True when Claude already saw this screen.

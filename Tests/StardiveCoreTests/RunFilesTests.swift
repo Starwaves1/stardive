@@ -3,7 +3,8 @@ import Testing
 @testable import StardiveCore
 
 struct RunFilesTests {
-    let files = RunFiles(directory: FileManager.default.temporaryDirectory.appending(path: "stardive-run-\(UUID().uuidString)"))
+    let temporary = TemporaryPath()
+    var files: RunFiles { RunFiles(directory: temporary.url) }
 
     func mode(_ url: URL) throws -> Int? {
         try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int

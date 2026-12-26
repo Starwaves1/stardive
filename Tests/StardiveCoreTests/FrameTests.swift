@@ -5,10 +5,6 @@ import Testing
 @testable import StardiveCore
 
 struct FrameTests {
-    func seen() -> SeenFrames {
-        SeenFrames(url: FileManager.default.temporaryDirectory.appending(path: "stardive-seen-\(UUID().uuidString).json"))
-    }
-
     func frame(_ level: UInt8, display: UInt32 = 1, changing cells: Int = 0, by delta: UInt8 = 0) -> FrameSignature {
         var luma = [UInt8](repeating: level, count: 256 * 160)
         for i in 0..<cells { luma[i] = level &+ delta }
@@ -41,7 +37,7 @@ struct FrameTests {
     }
 
     @Test func eachMessageCarriesTheScreenUnlessClaudeSawIt() {
-        let seen = seen()
+        let seen = SeenFrames.testing
         let dell = DisplayInfo(id: 3, name: "Dell", frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080))
         let shot = Screenshot(jpeg: Data([1, 2, 3]), geometry: ScreenGeometry(display: dell.frame), signature: frame(50, display: 3))
         let first = Glimpse.attach("open safari", shot: shot, display: dell, seen: seen, newSession: true)
@@ -56,8 +52,18 @@ struct FrameTests {
         #expect(Glimpse.attach("hi", shot: nil, display: nil, seen: seen, newSession: false) == ("hi", nil))
     }
 
+    @Test func framesSeenInMemoryAreSharedByCopiesAndForgotten() {
+        let seen = SeenFrames.inMemory()
+        let copy = seen
+        copy.remember(frame(50), display: 1)
+        #expect(seen.alreadySeen(frame(50)))
+        #expect(!SeenFrames.inMemory().alreadySeen(frame(50)))
+        seen.forget()
+        #expect(copy.last() == nil)
+    }
+
     @Test func aMessageMidTaskShowsTheDisplayClaudeSawLast() {
-        let seen = seen()
+        let seen = SeenFrames.testing
         let laptop = DisplayInfo(id: 1, name: "Built-in", frame: CGRect(x: 0, y: 0, width: 1440, height: 900), isMain: true)
         let odyssey = DisplayInfo(id: 3, name: "Odyssey", frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080))
         #expect(Glimpse.displayMidTask(seen: seen, in: [laptop, odyssey]) == nil)
@@ -79,7 +85,7 @@ struct FrameTests {
 
     @Test func actionsThatChangeNothingReturnNoImageButAskedForScreenshotsDo() async {
         let desktop = RecordingDesktop()
-        let seen = seen()
+        let seen = SeenFrames.testing
         let tools = StardiveTools(desktop: desktop, overlay: RecordingOverlay(), settle: .zero, seen: seen, log: { _ in })
         await desktop.show(frame(80))
         let first = await tools.call("click", ["x": 10, "y": 10])
@@ -125,6 +131,7 @@ struct FrameTests {
 struct SeenFramePrivacyTests {
     @Test func onlyADisplayAndAHashAreWritten() throws {
         let url = FileManager.default.temporaryDirectory.appending(path: "stardive-seen-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
         let seen = SeenFrames(url: url)
         let frame = FrameSignature(display: 3, luma: [UInt8](repeating: 77, count: 256 * 160))
         seen.remember(frame, display: 3)

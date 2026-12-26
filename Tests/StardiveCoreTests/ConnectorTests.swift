@@ -24,6 +24,7 @@ struct ConnectorTests {
 
     @Test func theListIsCachedForAnHourWithNamesOnly() throws {
         let cache = FileManager.default.temporaryDirectory.appending(path: "stardive-connectors-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: cache) }
         var calls = 0
         let list = { () throws -> String in calls += 1; return try String(contentsOf: Self.list, encoding: .utf8) }
         #expect(ConnectorDiscovery.load(cache: cache, now: t0, list: list).connectors.count == 12)
@@ -143,6 +144,7 @@ struct ConnectorTests {
 
     @Test func alwaysGrantsRoundTripInSettings() throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: "stardive-settings-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
         let file = SettingsFile(url: dir.appending(path: "settings.json"))
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try Data(#"{"connectors": {"always": ["claude_ai_Gmail"], "future": 1}}"#.utf8).write(to: file.url)
@@ -230,7 +232,8 @@ struct CatalogTests {
 }
 
 struct ServerResolverTests {
-    let home = FileManager.default.temporaryDirectory.appending(path: "stardive-home-\(UUID().uuidString)")
+    let temporary = TemporaryPath()
+    var home: URL { temporary.url }
 
     func write(_ path: String, _ json: String) throws {
         let url = home.appending(path: path)

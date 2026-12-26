@@ -18,10 +18,8 @@ struct AgentSessionTests {
     }
 
     func session(_ script: String, _ rec: Recorder, sendTimeout: Duration = AgentSession.sendTimeout) throws -> AgentSession {
-        let dir = FileManager.default.temporaryDirectory.appending(path: "stardive-tests-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return AgentSession(
-            command: .init(executable: "/bin/sh", arguments: ["-c", script], environment: ["PATH": "/usr/bin:/bin"], workingDirectory: dir.path),
+        AgentSession(
+            command: .init(executable: "/bin/sh", arguments: ["-c", script], environment: ["PATH": "/usr/bin:/bin"], workingDirectory: "/tmp"),
             onEvent: rec.add, onExit: rec.exited, sendTimeout: sendTimeout
         )
     }
@@ -99,6 +97,7 @@ struct AgentSessionTests {
     @Test func stopKillsTheWholeProcessGroupAndIsFinal() async throws {
         let rec = Recorder()
         let pidFile = FileManager.default.temporaryDirectory.appending(path: "stardive-grandchild-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: pidFile) }
         let s = try session("""
         sleep 300 &
         echo $! > '\(pidFile.path)'
@@ -127,6 +126,7 @@ struct AgentSessionTests {
     @Test(arguments: [true, false]) func stopLetsStardivesOwnProcessLeave(_ leaves: Bool) async throws {
         let rec = Recorder()
         let dir = FileManager.default.temporaryDirectory.appending(path: "stardive-own-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let trap = leaves ? "sleep 0.2; touch '\(dir.path)/left'; exit" : ""
         let own = "echo $$ > '\(dir.path)/own'; trap \"\(trap)\" TERM; while true; do sleep 0.02; done"

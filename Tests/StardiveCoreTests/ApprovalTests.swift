@@ -3,6 +3,7 @@ import Testing
 @testable import StardiveCore
 
 struct ApprovalTests {
+    let scripts = TemporaryPath()
     let request = ConnectorRequest(connector: Connector(name: "Notion"), reason: "search your notes", asked: Date(timeIntervalSince1970: 0))
 
     @Test func confidentAnswersApplyAndUnsureOnesPassThrough() {
@@ -30,7 +31,8 @@ struct ApprovalTests {
     }
 
     func fake(_ script: String, timeout: TimeInterval = 5) throws -> ClaudeApprovalClassifier {
-        let url = FileManager.default.temporaryDirectory.appending(path: "stardive-fake-claude-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: scripts.url, withIntermediateDirectories: true)
+        let url = scripts.url.appending(path: "fake-claude-\(UUID().uuidString)")
         try ("#!/bin/sh\n" + script + "\n").write(to: url, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
         return ClaudeApprovalClassifier(timeout: timeout, executable: url.path)

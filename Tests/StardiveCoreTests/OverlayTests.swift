@@ -612,7 +612,7 @@ struct SharedDisplayTests {
     @Test func coordinatesFollowTheDisplayOfTheMessageScreenshot() async {
         let desktop = RecordingDesktop()
         await desktop.set(displays: [DisplayToolTests.main, DisplayToolTests.left], front: 1)
-        let seen = SeenFrames(url: FileManager.default.temporaryDirectory.appending(path: "stardive-seen-\(UUID().uuidString).json"))
+        let seen = SeenFrames.testing
         let tools = StardiveTools(desktop: desktop, overlay: RecordingOverlay(), settle: .zero, seen: seen, log: { _ in })
         _ = await tools.call("screenshot", [:])
         _ = Glimpse.attach("click the first link", shot: Screenshot(jpeg: Data([1]), geometry: ScreenGeometry(display: DisplayToolTests.left.frame)),
