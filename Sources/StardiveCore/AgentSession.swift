@@ -187,17 +187,12 @@ public final class AgentSession: @unchecked Sendable {
     }
 
     private func readLines(_ fd: Int32) {
-        var pending = Data()
+        var lines = LineBuffer()
         var buffer = [UInt8](repeating: 0, count: 65536)
         while true {
             let n = read(fd, &buffer, buffer.count)
             if n <= 0 { break }
-            pending.append(contentsOf: buffer[0..<n])
-            while let newline = pending.firstIndex(of: 0x0A) {
-                let line = pending[pending.startIndex..<newline]
-                pending = Data(pending[(newline + 1)...])
-                deliver(StreamJSON.events(fromLine: String(decoding: line, as: UTF8.self)))
-            }
+            for line in lines.append(buffer[0..<n]) { deliver(StreamJSON.events(fromLine: line)) }
         }
         close(fd)
         reap()
@@ -236,6 +231,27 @@ public final class AgentSession: @unchecked Sendable {
             return _state
         }
         onExit(final)
+    }
+}
+
+/// Joins the chunks of a byte stream into lines. A line can be megabytes (a screenshot in a tool result), so each byte
+/// is searched for a newline once, when it arrives.
+struct LineBuffer {
+    /// The unfinished last line. It never holds a newline.
+    private var partial: [UInt8] = []
+
+    /// The lines `chunk` completes, without their newlines.
+    mutating func append(_ chunk: ArraySlice<UInt8>) -> [String] {
+        var lines: [String] = []
+        var rest = chunk
+        while let newline = rest.firstIndex(of: 0x0A) {
+            partial += rest[..<newline]
+            lines.append(String(decoding: partial, as: UTF8.self))
+            partial.removeAll(keepingCapacity: true)
+            rest = rest[(newline + 1)...]
+        }
+        partial += rest
+        return lines
     }
 }
 

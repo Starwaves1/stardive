@@ -69,7 +69,9 @@ public final class QuietInput: @unchecked Sendable {
         static let openLocation = KeyCombo(keyCode: KeyCombo.keyCodes["l"]!, flags: .maskCommand)
     }
 
-    public init() {}
+    private let windowWait: Duration
+
+    public init(windowWait: Duration = QuietInput.windowWait) { self.windowWait = windowWait }
 
     /// The window Claude last clicked, scrolled, dragged in, opened or moved.
     public var target: TargetWindow? { lock.withLock { aimed } }
@@ -223,8 +225,8 @@ public final class QuietInput: @unchecked Sendable {
 
     /// How long the target window gets to change after the first chunk of background typing.
     public static let typeProbe: Duration = .milliseconds(200)
-    /// Characters typed between looks at whether the user started talking: about 100 ms at LiveDesktop's 8 ms a character.
-    static let typeChunk = 12
+    /// Characters typed between looks at whether the user started talking: one burst, about 10 ms.
+    static let typeChunk = TypingBurst.limit
 
     /// Types `text` where `aim` says, in chunks, calling `between` (with the characters typed so far) before each one but
     /// the first; what it throws stops the typing. An app that drops posted events, or `foreground`, gets one focus loan
@@ -440,7 +442,7 @@ public final class QuietInput: @unchecked Sendable {
         if case .besideHim = aim, worked.app.isBrowser, combo.opensAddressBar { opening = .addressBar }
         // A browser's ⌘T opens a tab in the same window: nothing to wait for.
         let changesWindow = combo.changesWindow && !(worked.app.isBrowser && combo.opensAddressBar)
-        let wait: Duration = opening == .goToFolder ? Self.sheetWait : changesWindow ? Self.windowWait : .zero
+        let wait: Duration = opening == .goToFolder ? Self.sheetWait : changesWindow ? windowWait : .zero
         let follow: @Sendable () async -> Void = { await self.follow(desktop, from: worked, known: known, within: wait) }
         let route = try await press(desktop, combo, aim: aim, foreground: foreground, follow: follow)
         // After a turn the focused window is the user's.

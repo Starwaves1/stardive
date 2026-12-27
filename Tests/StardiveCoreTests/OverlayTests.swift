@@ -14,11 +14,17 @@ actor RecordingOverlay: Overlay {
     var calling = false
     var endedCall: String?
     var asking = false
+    /// How often input has asked whether it may go on.
+    private(set) var looks = 0
+    /// The looks after which the user's voice hold ends, and whether a request waits for the user then.
+    private var holdEnds: (after: Int, asking: Bool)?
     /// Claude's pointer: every cursor request, in order.
     var cursor: [OverlayRequest] = []
 
     func failing(_ message: String) { failure = message }
     func pause(_ on: Bool) { paused = on }
+    /// The user holds the talk key until input has found it held `count` times.
+    func pause(looks count: Int, thenAsk: Bool = false) { (paused, holdEnds) = (true, (looks + count, thenAsk)) }
     func heard(host: String) { hosts.insert(host) }
     func end() { live = false }
     func startCall() { calling = true }
@@ -26,6 +32,10 @@ actor RecordingOverlay: Overlay {
 
     func send(_ request: OverlayRequest) throws -> OverlayReply {
         if let failure { throw DesktopError(failure) }
+        if case .inputGate = request {
+            if let end = holdEnds, looks >= end.after { (paused, asking, holdEnds) = (false, end.asking, nil) }
+            looks += 1
+        }
         switch request {
         case .inputGate, .saidHost, .step, .requestConnector, .requestClaudeCode, .endCall: break
         case .cursorMove, .cursorHide: cursor.append(request)
@@ -105,8 +115,7 @@ struct DrawingToolTests {
     @Test func sayWithNoPlaceGoesByThePointerAndIsNotADrawing() async {
         let out = await tools.call("say", ["text": "  On it  "])
         #expect(!out.isError)
-        #expect(text(out).hasPrefix("said 5 characters by the pointer"))
-        #expect(out.content.contains { $0["type"] == "image" })
+        #expect(text(out) == "said 5 characters by the pointer.")
         #expect(await overlay.said == [Bubble("On it")])
         #expect(await overlay.drawings.isEmpty)
         #expect(await desktop.actions.isEmpty)
@@ -136,11 +145,36 @@ struct DrawingToolTests {
         #expect(await overlay.said.count == 1)
     }
 
+    /// Screenshots leave the bubble out. The settle is far longer than a busy Mac's delays.
+    @Test func sayAnswersInTextAtOnceWithoutLookingAtTheScreen() async {
+        let tools = StardiveTools(desktop: desktop, overlay: overlay, settle: .seconds(60), seen: .testing, log: sink.write)
+        let start = ContinuousClock.now
+        let out = await tools.call("say", ["text": "On it"])
+        #expect(ContinuousClock.now - start < .seconds(30))
+        #expect(!out.isError)
+        #expect(out.content.map { $0["type"]?.string } == ["text"])
+        #expect(await desktop.shots.isEmpty)
+        #expect(sink.lines == ["said 5 characters by the pointer"])
+    }
+
+    static let drawingCalls: [(String, [String: JSONValue])] = [
+        ("draw_shape", ["kind": "rect", "x": 1, "y": 1, "w": 5, "h": 5]), ("draw_text", ["x": 1, "y": 1, "text": "a"]), ("clear_drawings", [:]),
+    ]
+
+    @Test(arguments: drawingCalls) func drawingsGetTimeToShowThenAScreenshot(_ name: String, _ args: [String: JSONValue]) async {
+        let tools = StardiveTools(desktop: desktop, overlay: overlay, seen: .testing, log: sink.write)
+        let start = ContinuousClock.now
+        let out = await tools.call(name, args)
+        #expect(ContinuousClock.now - start >= .milliseconds(120))
+        #expect(out.content.contains { $0["type"] == "image" })
+        #expect(await desktop.shots == [1])
+    }
+
     @Test func inputWaitsWhileVoiceCaptureHoldsFocus() async {
         await overlay.pause(true)
         let tools = StardiveTools(desktop: desktop, overlay: overlay, settle: .zero, gatePoll: .milliseconds(5), seen: .testing, log: sink.write)
         let call = Task { await tools.call("click", ["x": 10, "y": 10]) }
-        try? await Task.sleep(for: .milliseconds(80))
+        #expect(await eventually { await overlay.looks >= 3 })
         #expect(await desktop.actions.isEmpty)
         await overlay.pause(false)
         #expect(await !call.value.isError)
@@ -155,7 +189,7 @@ struct DrawingToolTests {
         #expect(await !tools.call("screenshot", [:]).isError)
         #expect(await !tools.call("draw_text", ["x": 1, "y": 1, "text": "a"]).isError)
         let call = Task { await tools.call("type", ["text": "hi"]) }
-        try? await Task.sleep(for: .milliseconds(60))
+        #expect(await eventually { await overlay.looks >= 3 })
         #expect(await desktop.actions.isEmpty)
         await overlay.pause(false)
         #expect(await !call.value.isError)
@@ -612,7 +646,7 @@ struct SharedDisplayTests {
     @Test func coordinatesFollowTheDisplayOfTheMessageScreenshot() async {
         let desktop = RecordingDesktop()
         await desktop.set(displays: [DisplayToolTests.main, DisplayToolTests.left], front: 1)
-        let seen = SeenFrames(url: FileManager.default.temporaryDirectory.appending(path: "stardive-seen-\(UUID().uuidString).json"))
+        let seen = SeenFrames.testing
         let tools = StardiveTools(desktop: desktop, overlay: RecordingOverlay(), settle: .zero, seen: seen, log: { _ in })
         _ = await tools.call("screenshot", [:])
         _ = Glimpse.attach("click the first link", shot: Screenshot(jpeg: Data([1]), geometry: ScreenGeometry(display: DisplayToolTests.left.frame)),

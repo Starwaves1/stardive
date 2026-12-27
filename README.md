@@ -225,7 +225,10 @@ Opus Fast is `opus` plus `"fastMode": true` in `--settings`. The command line is
 
 Sessions are saved by `claude` like any Claude Code session, under `~/.claude/projects/`, with the working folder
 `~/.local/share/stardive/scratch`. These transcripts hold every screenshot and every word sent to Claude, and
-`claude` keeps them for its `cleanupPeriodDays` (30 days by default).
+Stardive deletes them, with their tool results, once they've been untouched for an hour: it checks when it starts and
+when a task ends, and never deletes the session it could still resume. To keep them for `claude`'s own
+`cleanupPeriodDays` (30 days by default), run `launchctl setenv STARDIVE_KEEP_TRANSCRIPTS 1` and restart Stardive (a
+restart of the Mac clears it). `Stardive run --fake` saves no transcript.
 
 The MCP server is the same binary, run as `Stardive mcp`. It talks to the app over a 0600 Unix socket,
 `~/.local/share/stardive/overlay.sock`.

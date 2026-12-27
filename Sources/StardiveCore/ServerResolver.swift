@@ -22,7 +22,7 @@ public struct ServerResolver: Sendable {
     /// `found` plus the servers Stardive offers itself (Ardia, the user's browser), unless the user's Claude Code already lists them.
     public func addingLocalServers(to found: ConnectorDiscovery.Found) -> ConnectorDiscovery.Found {
         guard !found.failed, localServer("ardia") != nil, !found.connectors.contains(where: { $0.name.lowercased() == "ardia" }) else { return found }
-        return .init(connectors: found.connectors + [Connector(name: "ardia", kind: .server)], failed: false)
+        return .init(connectors: found.connectors + [Connector(name: "ardia", kind: .server)], failed: false, listed: found.listed)
     }
 
     /// Ardia's MCP server, when its CLI is installed. Its own session keeps Stardive's tabs and refs apart from other agents'.

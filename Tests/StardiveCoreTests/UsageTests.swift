@@ -93,7 +93,9 @@ struct UsageTests {
     }
 
     @Test func theLogIsPrivateAndHoldsNoContent() throws {
-        let log = UsageLog(url: FileManager.default.temporaryDirectory.appending(path: "stardive-usage-\(UUID().uuidString).jsonl"))
+        let url = FileManager.default.temporaryDirectory.appending(path: "stardive-usage-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let log = UsageLog(url: url)
         var meter = UsageMeter()
         let recordMaybe = meter.record(try results()[0], steps: 2, at: Date(timeIntervalSince1970: 1_800_000_000))
         let record = try #require(recordMaybe)
@@ -107,6 +109,109 @@ struct UsageTests {
         #expect(text.contains("\"cache_write_1h\":13313"))
         try log.reset()
         #expect(log.records().isEmpty)
+    }
+
+    static let utc: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        calendar.firstWeekday = 1
+        return calendar
+    }()
+
+    /// Saturday 2026-12-19, 12:00 UTC.
+    static let saturday = utc.date(from: DateComponents(year: 2026, month: 12, day: 19, hour: 12))!
+
+    func withLog(_ body: (UsageLog) throws -> Void) throws {
+        let log = UsageLog(url: FileManager.default.temporaryDirectory.appending(path: "stardive-usage-\(UUID().uuidString).jsonl"))
+        defer { try? log.reset() }
+        try body(log)
+    }
+
+    func record(_ at: Date, _ usd: Double, model: String = "claude-sonnet-5-5") -> UsageRecord {
+        UsageRecord(at: at, model: model, tokens: Tokens(input: 10, output: 3), models: [model: Tokens(input: 10, output: 3)],
+                    usd: usd, claudeUSD: usd * 2, steps: 1, durationMs: 1)
+    }
+
+    /// What reading the whole file gives.
+    func fresh(_ log: UsageLog, now: Date) -> UsageSummary { UsageSummary(log.records(), now: now, calendar: Self.utc) }
+
+    @Test func eachAppendShowsInTheSummaryAsIfTheFileWereRead() throws {
+        try withLog { log in
+            let now = Self.saturday
+            #expect(log.summary(now: now, calendar: Self.utc) == UsageSummary())
+            for i in 0..<40 {
+                // Back through the day, week and month, at odd fractions of a second.
+                let at = now.addingTimeInterval(Double(-i) * 40_000.37)
+                try log.append(record(at, 0.1 * Double(i) + 0.07, model: ["claude-opus-5-5", "claude-haiku-5-5", "other"][i % 3]))
+                #expect(log.summary(now: now, calendar: Self.utc) == fresh(log, now: now))
+            }
+            #expect(log.summary(now: now, calendar: Self.utc).all.results == 40)
+        }
+    }
+
+    /// Made unreadable, the file can't be what the summary comes from.
+    @Test func anAppendedRecordIsCountedWithoutReadingTheFileAgain() throws {
+        try withLog { log in
+            let now = Self.saturday
+            try log.append(record(now, 1))
+            #expect(log.summary(now: now, calendar: Self.utc).today.usd == 1)
+            try log.append(record(now, 2))
+            try FileManager.default.setAttributes([.posixPermissions: 0o200], ofItemAtPath: log.url.path)
+            #expect(log.records().isEmpty)
+            #expect(log.summary(now: now, calendar: Self.utc).today.usd == 3)
+        }
+    }
+
+    @Test func aFileChangedBySomethingElseIsReadAgain() throws {
+        try withLog { log in
+            let now = Self.saturday
+            func total() -> Double { log.summary(now: now, calendar: Self.utc).all.usd }
+            try log.append(record(now, 1))
+            #expect(total() == 1)
+            // Another log on the same file, with and without a summary between its write and ours.
+            let other = UsageLog(url: log.url)
+            try other.append(record(now, 2))
+            #expect(total() == 3)
+            try other.append(record(now, 4))
+            try log.append(record(now, 8))
+            #expect(total() == 15)
+            // Edited to the same size.
+            let text = try String(contentsOf: log.url, encoding: .utf8)
+            try text.replacingOccurrences(of: "\"usd\":8", with: "\"usd\":9").write(to: log.url, atomically: false, encoding: .utf8)
+            #expect(total() == 16)
+            // Cut off mid-line: the next append lands on that half line, so neither can be read.
+            try (text + "{\"at\":").write(to: log.url, atomically: true, encoding: .utf8)
+            #expect(total() == 15)
+            try log.append(record(now, 32))
+            #expect(total() == 15)
+            try log.append(record(now, 64))
+            #expect(total() == 79)
+            try log.reset()
+            #expect(total() == 0)
+            try log.append(record(now, 1))
+            #expect(total() == 1)
+        }
+    }
+
+    @Test func theSummaryRollsOverAtMidnightWithNothingAppended() throws {
+        try withLog { log in
+            let (saturday, sunday) = (Self.saturday, Self.saturday + 86_400)
+            try log.append(record(saturday - 86_400, 1))
+            try log.append(record(saturday, 2))
+            func usd(_ now: Date) -> [Double] {
+                let s = log.summary(now: now, calendar: Self.utc)
+                return [s.today.usd, s.week.usd, s.month.usd, s.all.usd]
+            }
+            #expect(usd(saturday) == [2, 3, 3, 3])
+            #expect(usd(saturday + 12 * 3600 - 1) == [2, 3, 3, 3])
+            // Sunday starts both a day and a week.
+            #expect(usd(saturday + 12 * 3600) == [0, 0, 3, 3])
+            // Appended after midnight, before any summary of the new day.
+            #expect(usd(saturday) == [2, 3, 3, 3])
+            try log.append(record(sunday, 4))
+            #expect(usd(sunday) == [4, 4, 7, 7])
+            #expect(usd(sunday + 14 * 86_400) == [0, 0, 0, 7])
+        }
     }
 
     @Test func aHeavySessionStartIsFlagged() throws {

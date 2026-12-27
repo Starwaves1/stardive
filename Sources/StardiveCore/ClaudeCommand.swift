@@ -179,10 +179,12 @@ public enum ClaudeCommand {
         return .object(settings)
     }
 
+    /// `savesTranscript`: off only for a session nothing will resume; claude then writes nothing to ~/.claude/projects.
     public static func arguments(mcpExecutable: String, mcpArguments: [String], model: String = "sonnet", fastMode: Bool = false, call: Bool = false,
                                  memoryIndex: String? = nil, scripts: Bool = true, socket: String = OverlaySocket.defaultPath,
                                  connectors: [Connector] = [], hiddenConnectors: [Connector] = [], catalog: String? = nil,
-                                 servers: [String: JSONValue] = [:], resume: String? = nil) -> [String] {
+                                 servers: [String: JSONValue] = [:], resume: String? = nil,
+                                 savesTranscript: Bool = true) -> [String] {
         let mcpConfig: JSONValue = .object([
             "mcpServers": .object([
                 "stardive": .object([
@@ -200,7 +202,7 @@ public enum ClaudeCommand {
         // WebSearch only: its queries go to the search provider. WebFetch would send text to any URL, past open_url's URLGuard.
         let builtIn = scripts ? ["Bash", "WebSearch"] : ["WebSearch"]
         let allowed = ["mcp__stardive"] + builtIn + connectors.map(\.toolPrefix)
-        return mcpScope + (resume.map { ["--resume", $0] } ?? []) + [
+        return mcpScope + (resume.map { ["--resume", $0] } ?? []) + (savesTranscript ? [] : ["--no-session-persistence"]) + [
             "-p",
             "--model", model,
             "--input-format", "stream-json",

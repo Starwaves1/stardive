@@ -26,6 +26,7 @@ struct ActTests {
 
     @Test func fixtureProcessesShareOneScreen() async throws {
         let state = FileManager.default.temporaryDirectory.appending(path: "stardive-frame-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: state) }
         let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "../../fixtures/targets").standardized
         let first = try FakeDesktop(path: fixture, actionLog: nil, stateFile: state)
         await first.click(at: CGPoint(x: 152, y: 240), button: .left, count: 1)
@@ -45,6 +46,7 @@ struct ActTests {
 
     @Test func theScriptKitIsInstalledAndPointsAtTheBinary() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "stardive-kit-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
         try ActKit.install(binary: "/Applications/Stardive's Copy/Stardive", root: root)
         let wrapper = try String(contentsOf: root.appending(path: "bin/stardive"), encoding: .utf8)
         #expect(wrapper.contains(#"exec '/Applications/Stardive'\''s Copy/Stardive' "$@""#))
@@ -57,7 +59,7 @@ struct ActTests {
         #expect(env["PYTHONPATH"] == ActKit.pythonDirectory.path)
     }
 
-    @Test func onlyTheFirstMCPServerUnderClaudeIsTrusted() throws {
+    @Test func onlyTheFirstMCPServerUnderClaudeIsTrusted() async throws {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = ["-c", "/bin/sleep 30 & echo $!; /bin/sleep 0.3; /bin/sleep 31 & /bin/cat >/dev/null & wait"]
@@ -67,7 +69,7 @@ struct ActTests {
         try p.run()
         defer { for pid in ProcessTree.descendants(of: p.processIdentifier) { kill(pid, SIGKILL) }; p.terminate() }
         let first = pid_t(String(decoding: out.fileHandleForReading.availableData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
-        for _ in 0..<50 where ProcessTree.descendants(of: p.processIdentifier).count < 3 { Thread.sleep(forTimeInterval: 0.05) }
+        #expect(await eventually { ProcessTree.descendants(of: p.processIdentifier).count >= 3 })
         let found = ProcessTree.mcpServer(under: p.processIdentifier, executable: "/bin/sleep")
         #expect(first != nil && found == first)
         #expect(ProcessTree.mcpServer(under: p.processIdentifier, executable: "/bin/ls") == nil)
@@ -81,17 +83,17 @@ struct ActTests {
         #expect(ProcessTree.earliest([(pid: 7, path: "/private/tmp", started: 1)], running: "/tmp") == 7)
     }
 
-    @Test func stopFindsProcessesOutsideTheGroup() throws {
+    @Test func stopFindsProcessesOutsideTheGroup() async throws {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         p.arguments = ["-c", "sleep 30 & wait"]
         try p.run()
         defer { p.terminate() }
         var found: [pid_t] = []
-        for _ in 0..<50 where found.isEmpty {
+        #expect(await eventually {
             found = ProcessTree.descendants(of: p.processIdentifier)
-            Thread.sleep(forTimeInterval: 0.02)
-        }
+            return !found.isEmpty
+        })
         #expect(found.count == 1)
         for pid in found { kill(pid, SIGKILL) }
     }

@@ -58,21 +58,23 @@ public enum KeyTurn {
 
     /// Gives `inputs` in one turn, calling `between` (with how many were given) before each but the first; what it throws
     /// ends the turn. The user is made to wait for the first one, up to `patience`, or it would never get anywhere beside a fast typist.
-    public static func take(_ system: some TurnSystem, _ inputs: [TurnInput], between: (Int) async throws -> Void) async throws -> Turn {
+    public static func take(_ system: some TurnSystem, _ inputs: [TurnInput], clock: some Clock<Duration> = ContinuousClock(),
+                            between: (Int) async throws -> Void) async throws -> Turn {
         for _ in 1...tries {
-            let turn = try await takeOnce(system, inputs, between: between)
+            let turn = try await takeOnce(system, inputs, clock, between: between)
             if turn.given > 0 || turn.end != .interrupted { return turn }
         }
         return Turn(given: 0, end: .refused)
     }
 
-    private static func takeOnce(_ system: some TurnSystem, _ inputs: [TurnInput], between: (Int) async throws -> Void) async throws -> Turn {
-        guard await hold(system) else { return Turn(given: 0, end: .refused) }
+    private static func takeOnce(_ system: some TurnSystem, _ inputs: [TurnInput], _ clock: some Clock<Duration>,
+                                 between: (Int) async throws -> Void) async throws -> Turn {
+        guard await hold(system, clock) else { return Turn(given: 0, end: .refused) }
         defer { system.release() }
         var given = 0, end = Turn.End.refused
         var failure: Error?
         system.moveKeys(to: .claudes)
-        if await FocusLoan.holds(within: switchWait, poll: poll, { system.hasKeys(.claudes) }) {
+        if await FocusLoan.holds(within: switchWait, poll: poll, clock: clock, { system.hasKeys(.claudes) }) {
             end = .done
             do {
                 giving: for input in inputs {
@@ -96,35 +98,35 @@ public enum KeyTurn {
             }
         }
         system.moveKeys(to: .user)
-        if await !FocusLoan.holds(within: backWait, poll: poll, { system.hasKeys(.user) }) {
+        if await !FocusLoan.holds(within: backWait, poll: poll, clock: clock, { system.hasKeys(.user) }) {
             system.forceKeysBack()
             // Let go sooner, the user's keys would go to Claude's window. The tap has the last word (`HisKeys.longestWait`). A slow Mac gets
             // there here, and may take more turns.
-            if await !FocusLoan.holds(within: forceWait, poll: poll, { system.hasKeys(.user) }), end == .interrupted { end = .refused }
+            if await !FocusLoan.holds(within: forceWait, poll: poll, clock: clock, { system.hasKeys(.user) }), end == .interrupted { end = .refused }
         }
-        try? await Task.sleep(for: settle)
+        try? await clock.sleep(for: settle)
         // A menu Claude's click was slow to open may have taken the keyboard meanwhile.
-        if !system.hasKeys(.user), await FocusLoan.holds(within: forceWait, poll: poll, { system.hasKeys(.user) }) {
-            try? await Task.sleep(for: settle)
+        if !system.hasKeys(.user), await FocusLoan.holds(within: forceWait, poll: poll, clock: clock, { system.hasKeys(.user) }) {
+            try? await clock.sleep(for: settle)
         }
         if let failure { throw failure }
         return Turn(given: given, end: end)
     }
 
     /// Holds the user's keys once the user pauses. False, with nothing held, when this is no time for a turn.
-    private static func hold(_ system: some TurnSystem) async -> Bool {
-        let start = ContinuousClock.now
-        while ContinuousClock.now - start < gapWait * 2, system.mayGive {
+    private static func hold(_ system: some TurnSystem, _ clock: some Clock<Duration>) async -> Bool {
+        let start = clock.now
+        while start.duration(to: clock.now) < gapWait * 2, system.mayGive {
             // Beside someone who never pauses, right after a key leaves the longest until the next.
-            let isLate = ContinuousClock.now - start >= gapWait
+            let isLate = start.duration(to: clock.now) >= gapWait
             let idle = system.idle()
             if idle >= gap || isLate && idle >= lastKey && idle < lastKey * 2 {
                 guard system.begin(), system.hold() else { return false }
-                try? await Task.sleep(for: secondLook)
+                try? await clock.sleep(for: secondLook)
                 if system.idle() >= (isLate ? lastKey : gap) { return true }
                 system.release()
             }
-            try? await Task.sleep(for: .milliseconds(3))
+            try? await clock.sleep(for: .milliseconds(3))
         }
         return false
     }

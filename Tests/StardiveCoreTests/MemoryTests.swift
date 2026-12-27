@@ -3,11 +3,11 @@ import Testing
 @testable import StardiveCore
 
 struct MemoryTests {
+    let temporary = TemporaryPath()
     let store: MemoryStore
 
     init() throws {
-        let root = FileManager.default.temporaryDirectory.appending(path: "stardive-memory-\(UUID().uuidString)")
-        store = MemoryStore(root: root)
+        store = MemoryStore(root: temporary.url.appending(path: "memory"))
         try store.prepare()
     }
 
@@ -37,7 +37,7 @@ struct MemoryTests {
         for bad in ["../escape.md", "/etc/passwd", "~/x.md", "people/../../x.md", ".hidden.md", "people/.git/config"] {
             #expect(throws: MemoryError.self, "\(bad)") { try store.write(bad, "x") }
         }
-        let outside = FileManager.default.temporaryDirectory.appending(path: "stardive-outside-\(UUID().uuidString)")
+        let outside = temporary.url.appending(path: "outside")
         try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
         try FileManager.default.createSymbolicLink(at: store.root.appending(path: "people/link"), withDestinationURL: outside)
         #expect(throws: MemoryError.self) { try store.write("people/link/x.md", "x") }

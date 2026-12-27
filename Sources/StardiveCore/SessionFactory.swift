@@ -21,6 +21,8 @@ public struct SessionOptions: Sendable {
     public var servers: [String: JSONValue] = [:]
     /// Continue this claude conversation (its transcript in ~/.claude/projects) instead of starting a new one.
     public var resume: String?
+    /// Must stay on for any session that may be resumed.
+    public var savesTranscript = true
 
     public init(fakeFixture: String? = nil, actionLog: String? = nil) {
         self.fakeFixture = fakeFixture
@@ -75,7 +77,8 @@ public enum SessionFactory {
                                               memoryIndex: options.memory.flatMap { store in (try? store.prepare()).map { store.index() } },
                                               scripts: scripts, socket: options.overlay,
                                               connectors: options.connectors, hiddenConnectors: options.hiddenConnectors,
-                                              catalog: options.catalog, servers: options.servers, resume: options.resume))
+                                              catalog: options.catalog, servers: options.servers, resume: options.resume,
+                                              savesTranscript: options.savesTranscript))
         let command = AgentSession.Command(
             executable: claude,
             arguments: arguments,

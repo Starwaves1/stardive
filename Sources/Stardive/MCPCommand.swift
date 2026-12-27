@@ -19,7 +19,9 @@ enum MCPCommand {
             if let fake {
                 desktop = try FakeDesktop(path: URL(fileURLWithPath: fake), actionLog: value(args, "--actions").map(URL.init(fileURLWithPath:)))
             } else {
-                desktop = LiveDesktop(stardivePID: owner)
+                let live = LiveDesktop(stardivePID: owner)
+                Task { await live.warmUp() }
+                desktop = live
             }
         } catch {
             log("cannot start: \(error)")

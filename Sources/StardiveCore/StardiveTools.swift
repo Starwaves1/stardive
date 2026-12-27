@@ -10,7 +10,7 @@ public struct ToolOutput: Sendable, Equatable {
     }
 }
 
-/// The MCP tool surface: argument validation, pixel→point mapping, and a fresh screenshot after every action.
+/// The MCP tool surface: argument validation, pixel→point mapping, and a fresh screenshot after every action but `say`.
 public struct StardiveTools: Sendable {
     let desktop: any Desktop
     let overlay: any Overlay
@@ -32,6 +32,8 @@ public struct StardiveTools: Sendable {
     /// Tools that wait while the user talks and fail while a request waits for the user: input, and window moves that steal focus or switch Spaces.
     static let gatedTools = inputTools.union(["move_window", "set_fullscreen"])
 
+    /// `settle`: how long a drawing gets to reach the screen before its screenshot. Measured 2026-12-26 on a busy Mac: at
+    /// 35 ms most screenshots missed the drawing, at 90 ms one in 14 did, at 120 ms none.
     public init(desktop: any Desktop, overlay: any Overlay, settle: Duration = .milliseconds(120),
                 gatePoll: Duration = .milliseconds(100), pauseLimit: Duration = .seconds(10),
                 seen: SeenFrames = SeenFrames(),
@@ -90,8 +92,10 @@ public struct StardiveTools: Sendable {
         tool("open_app", "Open an app by name, e.g. \"TextEdit\", without taking the user's keyboard focus; your typing and keys then go to it.",
              ["name": .object(["type": "string"])], ["name"]),
         tool("open_url", "Open an http(s) URL in the default browser.", ["url": .object(["type": "string"])], ["url"]),
-        tool("wait", "Wait, then take a screenshot. Actions already wait for the screen to settle; use this only for things that load slowly on purpose.",
-             ["ms": .object(["type": "integer", "minimum": 100, "maximum": 10000, "description": "default 500"])], []),
+        tool("wait", "Wait for something slow, then take a screenshot. ms is a maximum: it returns early once the screen changes and goes quiet, and waits all of it if nothing changes. Pass fixed: true to always wait the full ms. Actions already wait for the screen to settle; use this only for things that load slowly on purpose.", [
+            "ms": .object(["type": "integer", "minimum": 100, "maximum": 10000, "description": "the longest to wait; default 500"]),
+            "fixed": .object(["type": "boolean", "description": "true to always wait the full ms instead of returning early when the screen changes and settles"]),
+        ], []),
         tool("draw_shape", "Draw on top of the screen to show the user something. Stays until clear_drawings or the task ends; never blocks clicks. Returns an id.", [
             "display": displayParam,
             "kind": .object(["type": "string", "enum": ["rect", "ellipse", "line", "arrow"]]),
@@ -172,10 +176,12 @@ public struct StardiveTools: Sendable {
                 let outcome = await desktop.settle(display: display.id, focus: await settleFocus(on: display.id))
                 settled = outcome
                 summary += ", " + Settler.describe(outcome)
-            } else if ["draw_shape", "draw_text", "say", "clear_drawings"].contains(name) {
+            } else if ["draw_shape", "draw_text", "clear_drawings"].contains(name) {
                 try await Task.sleep(for: settle)
             }
             if name != "screenshot" { log(Self.withoutTitles(summary, of: name)) }
+            // Screenshots leave the bubble out, so there is nothing new to show Claude.
+            if name == "say" { return ToolOutput(content: [.object(["type": "text", "text": .string("\(summary).")])], isError: false) }
             let shot = try await desktop.screenshot(display: display.id)
             let g = shot.geometry
             var unsettled = false
@@ -496,8 +502,12 @@ public struct StardiveTools: Sendable {
             return "cleared \(reply.cleared ?? 0) drawings"
         case "wait":
             let ms = min(max(args["ms"]?.int ?? 500, 100), 10000)
-            try await Task.sleep(for: .milliseconds(ms))
-            return "waited \(ms) ms"
+            if args["fixed"] == .bool(true) {
+                try await Task.sleep(for: .milliseconds(ms))
+                return "waited \(ms) ms"
+            }
+            let outcome = try await desktop.waitForChange(display: display.id, focus: await settleFocus(on: display.id), limit: .milliseconds(ms))
+            return "wait up to \(ms) ms, \(AdaptiveWaiter.describe(outcome))"
         default:
             throw DesktopError("unknown tool \(name)")
         }

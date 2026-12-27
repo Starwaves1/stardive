@@ -114,6 +114,21 @@ public enum WallpaperColor {
     }
 }
 
+/// A wallpaper picture as it is on disk now: its color is worked out again only when one of these changes.
+public struct WallpaperFile: Hashable, Sendable {
+    let path: String
+    let modified: Date
+    let size: Int
+
+    /// Nil when there is no such file.
+    public init?(_ url: URL) {
+        path = url.resolvingSymlinksInPath().path
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+              let modified = attributes[.modificationDate] as? Date, let size = attributes[.size] as? Int else { return nil }
+        (self.modified, self.size) = (modified, size)
+    }
+}
+
 /// When to look at the wallpapers again: on a display, Space or appearance change, else every 5 minutes at most.
 public enum ThemeRefresh {
     public static let interval: TimeInterval = 300

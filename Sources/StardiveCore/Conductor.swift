@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 
 /// Stardive's decisions about speech, sessions and replies, kept apart from the windows and processes that carry them out.
-public struct Conductor: Sendable {
+public struct Conductor: Sendable, Equatable {
     public enum Speech: Sendable, Equatable {
         case stop
         case startNew(String)
@@ -86,7 +86,7 @@ public struct Conductor: Sendable {
     /// After the wake word alone, or a request cut off at `UtteranceSegmenter.maxLength`, what the user starts saying within
     /// this long needs no wake word.
     public static let wakeGrace: TimeInterval = 5
-    private struct WakePass: Sendable {
+    private struct WakePass: Sendable, Equatable {
         let until: Date
         /// Carried over a cut-off. It isn't carried again: with a TV on every utterance is cut off, and all of it would
         /// reach Claude.
@@ -345,6 +345,14 @@ public struct Conductor: Sendable {
 
     public mutating func couldNotStart() {
         sessionExited()
+    }
+
+    /// Every couple of seconds: notices secure input and a stall, and expires what ran out. True when the session went quiet
+    /// and must be closed. With nothing to notice it leaves `self` equal to what it was, so the caller has nothing to redraw.
+    public mutating func tick(secureInput on: Bool, pointer: CGPoint, at now: Date) -> Bool {
+        secureInput(on, pointer: pointer, at: now)
+        checkStall(pointer: pointer, at: now)
+        return expireIfQuiet(at: now)
     }
 
     public mutating func expireIfQuiet(at now: Date) -> Bool {

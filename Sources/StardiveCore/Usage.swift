@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Tokens one result used, by kind.
@@ -151,9 +152,32 @@ public enum UsageGuard {
     }
 }
 
-/// ~/.local/share/stardive/usage.jsonl (0600): one line per finished result.
-public struct UsageLog: Sendable {
+/// ~/.local/share/stardive/usage.jsonl (0600): one line per finished result. The file only grows, so its summary is kept
+/// and each appended record added to it; the file is read again when something else changed it or a new day began.
+public final class UsageLog: @unchecked Sendable {
     public let url: URL
+    private let lock = NSLock()
+    private var cache: Cache?
+
+    private struct Cache {
+        var file: FileVersion
+        let starts: UsageSummary.Starts
+        var summary: UsageSummary
+    }
+
+    /// Differs whenever the file was written to or replaced.
+    private struct FileVersion: Equatable {
+        let inode: UInt64
+        let size: Int64
+        let seconds, nanoseconds: Int
+
+        init?(_ url: URL) {
+            var info = stat()
+            guard stat(url.path, &info) == 0 else { return nil }
+            (inode, size) = (info.st_ino, info.st_size)
+            (seconds, nanoseconds) = (info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec)
+        }
+    }
 
     public static var defaultURL: URL { StardiveLog.directory.appending(path: "usage.jsonl") }
 
@@ -162,6 +186,22 @@ public struct UsageLog: Sendable {
     }
 
     public func append(_ record: UsageRecord) throws {
+        try lock.withLock {
+            let current = cache.flatMap { $0.file == FileVersion(url) ? $0 : nil }
+            cache = nil
+            let line = try write(record)
+            guard var next = current, let file = FileVersion(url),
+                  file.inode == next.file.inode, file.size == next.file.size + Int64(line.count),
+                  // As the file holds it: dates there are whole seconds.
+                  let stored = try? Self.decoder().decode(UsageRecord.self, from: line) else { return }
+            next.summary.add(stored, starts: next.starts)
+            next.file = file
+            cache = next
+        }
+    }
+
+    /// Returns the line written.
+    private func write(_ record: UsageRecord) throws -> Data {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = .sortedKeys
@@ -174,13 +214,22 @@ public struct UsageLog: Sendable {
         defer { try? handle.close() }
         try handle.seekToEnd()
         try handle.write(contentsOf: line)
+        return line
     }
 
-    public func records() -> [UsageRecord] {
+    public func records() -> [UsageRecord] { Self.records(in: text()) }
+
+    private func text() -> String { (try? String(contentsOf: url, encoding: .utf8)) ?? "" }
+
+    private static func records(in text: String) -> [UsageRecord] {
+        let decoder = decoder()
+        return text.split(separator: "\n").compactMap { try? decoder.decode(UsageRecord.self, from: Data($0.utf8)) }
+    }
+
+    private static func decoder() -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-        return text.split(separator: "\n").compactMap { try? decoder.decode(UsageRecord.self, from: Data($0.utf8)) }
+        return decoder
     }
 
     public func reset() throws {
@@ -188,7 +237,17 @@ public struct UsageLog: Sendable {
     }
 
     public func summary(now: Date = Date(), calendar: Calendar = .current) -> UsageSummary {
-        UsageSummary(records(), now: now, calendar: calendar)
+        let starts = UsageSummary.Starts(now: now, calendar: calendar)
+        return lock.withLock {
+            // Taken before reading, so a write during the read shows as a change next time.
+            let file = FileVersion(url)
+            if let cache, cache.file == file, cache.starts == starts { return cache.summary }
+            let text = text()
+            let summary = UsageSummary(Self.records(in: text), starts: starts)
+            // After half a line, or in a file that can't be read, an appended record isn't readable either: don't count on it.
+            cache = text.hasSuffix("\n") ? file.map { Cache(file: $0, starts: starts, summary: summary) } : nil
+            return summary
+        }
     }
 }
 
@@ -215,25 +274,38 @@ public struct UsageSummary: Sendable, Equatable {
     public var all = Totals()
     public var byModel: [String: Totals] = [:]
 
+    /// When the current day, week and month began, in `calendar`'s time zone (the user's local one in the app).
+    struct Starts: Equatable {
+        let day, week, month: Date
+
+        init(now: Date, calendar: Calendar) {
+            day = calendar.startOfDay(for: now)
+            week = calendar.dateInterval(of: .weekOfYear, for: now)?.start ?? day
+            month = calendar.dateInterval(of: .month, for: now)?.start ?? day
+        }
+    }
+
     public init() {}
 
-    /// Day, week and month boundaries in `calendar`'s time zone (the user's local one in the app).
     public init(_ records: [UsageRecord], now: Date, calendar: Calendar) {
-        let day = calendar.startOfDay(for: now)
-        let week = calendar.dateInterval(of: .weekOfYear, for: now)?.start ?? day
-        let month = calendar.dateInterval(of: .month, for: now)?.start ?? day
-        for r in records {
-            all.add(r)
-            if r.at >= day { today.add(r) }
-            if r.at >= week { self.week.add(r) }
-            if r.at >= month { self.month.add(r) }
-            for (model, tokens) in r.models {
-                var one = r
-                one.tokens = tokens
-                one.usd = Pricing.usd(model, tokens)
-                one.claudeUSD = nil
-                byModel[model, default: Totals()].add(one)
-            }
+        self.init(records, starts: Starts(now: now, calendar: calendar))
+    }
+
+    init(_ records: [UsageRecord], starts: Starts) {
+        for r in records { add(r, starts: starts) }
+    }
+
+    mutating func add(_ r: UsageRecord, starts: Starts) {
+        all.add(r)
+        if r.at >= starts.day { today.add(r) }
+        if r.at >= starts.week { week.add(r) }
+        if r.at >= starts.month { month.add(r) }
+        for (model, tokens) in r.models {
+            var one = r
+            one.tokens = tokens
+            one.usd = Pricing.usd(model, tokens)
+            one.claudeUSD = nil
+            byModel[model, default: Totals()].add(one)
         }
     }
 

@@ -9,11 +9,14 @@ final class AgentCursorWindow {
     private let window = OverlayWindow.make(frame: .zero, title: Replies.cursorTitle)
     private let view = AgentCursorView()
     private var ticker: Timer?
+    private var pace: Pace?
     private var idle: Timer?
     private var shown = false
-    private var beat = 0
-    /// Whether the window still covers the last glide and its trail, not just the resting pointer.
-    private var wide = false
+
+    /// Redraws a second: smooth while something flies, slower while the pointer only twinkles.
+    private enum Pace: Double {
+        case flying = 60, resting = 20
+    }
 
     init() {
         window.contentView = view
@@ -25,20 +28,13 @@ final class AgentCursorWindow {
         let from = shown ? view.galaxy.glide.position(at: now) : nil
         view.galaxy.calm = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         view.galaxy.move(from: from, to: point, action: action, at: now)
-        wide = true
         cover([from ?? point, point])
         if !shown {
             shown = true
             window.orderFrontRegardless()
             NSAnimationContext.runAnimationGroup { $0.duration = 0.12; window.animator().alphaValue = 1 }
         }
-        if ticker == nil {
-            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.tick() }
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            ticker = timer
-        }
+        redraw(at: .flying)
         hide(after: CursorGlide.idleFade)
     }
 
@@ -58,22 +54,32 @@ final class AgentCursorWindow {
         NSAnimationContext.runAnimationGroup({ $0.duration = 0.3; window.animator().alphaValue = 0 }) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, !self.shown else { return }
-                self.ticker?.invalidate()
-                self.ticker = nil
+                self.redraw(at: nil)
                 self.window.orderOut(nil)
             }
         }
     }
 
-    /// Every beat while something flies; every third while it only twinkles.
+    private func redraw(at next: Pace?) {
+        guard next != pace else { return }
+        pace = next
+        ticker?.invalidate()
+        ticker = next.map { next in
+            let timer = Timer(timeInterval: 1 / next.rawValue, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.tick() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            return timer
+        }
+    }
+
+    /// Once nothing flies any more, the window shrinks from the last glide and its trail to the resting pointer.
     private func tick() {
-        beat += 1
-        let busy = ProcessInfo.processInfo.systemUptime < view.galaxy.busyUntil
-        if !busy, wide {
-            wide = false
+        if pace == .flying, ProcessInfo.processInfo.systemUptime >= view.galaxy.busyUntil {
+            redraw(at: .resting)
             cover([view.galaxy.tip])
         }
-        if busy || beat % 3 == 0 { view.needsDisplay = true }
+        view.needsDisplay = true
     }
 
     /// Fits the window around `points` and what flies from them, on the display it ends on.

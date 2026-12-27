@@ -144,25 +144,15 @@ struct ChatPanel: View {
     }
 }
 
-/// Follows the newest message unless the user has scrolled up to read.
+/// Follows the newest message unless the user has scrolled up to read. The anchor does the following: `scrollTo` stops
+/// short in a lazy stack, whose heights are estimates until its rows are built.
 struct ChatScroll: View {
     let history: ChatHistory
     var accent = Color.accentColor
-    @State private var following = true
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                ChatLog(history: history, accent: accent)
-                Color.clear.frame(height: 1).id("end")
-                    .onAppear { following = true }
-                    .onDisappear { following = false }
-            }
-            .onChange(of: history) {
-                if following { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) } }
-            }
-            .onAppear { proxy.scrollTo("end", anchor: .bottom) }
-        }
+        ScrollView { ChatLog(history: history, accent: accent) }
+            .defaultScrollAnchor(.bottom)
     }
 }
 
@@ -171,16 +161,24 @@ struct ChatLog: View {
     var accent = Color.accentColor
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(history.entries) { entry in
-                row(entry).help(entry.at.formatted(date: .omitted, time: .standard))
-            }
+        LazyVStack(alignment: .leading, spacing: 8) {
+            ForEach(history.entries) { ChatRow(entry: $0, accent: accent) }
         }
         .padding(.vertical, 2)
     }
+}
+
+/// One view per entry, so the lazy stack can count its rows without building them.
+struct ChatRow: View {
+    let entry: ChatHistory.Entry
+    var accent = Color.accentColor
+
+    var body: some View {
+        content.help(entry.at.formatted(date: .omitted, time: .standard))
+    }
 
     @ViewBuilder
-    private func row(_ entry: ChatHistory.Entry) -> some View {
+    private var content: some View {
         switch entry.kind {
         case .user(let text):
             Text(text)

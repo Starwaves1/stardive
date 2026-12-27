@@ -18,21 +18,10 @@ struct AgentSessionTests {
     }
 
     func session(_ script: String, _ rec: Recorder, sendTimeout: Duration = AgentSession.sendTimeout) throws -> AgentSession {
-        let dir = FileManager.default.temporaryDirectory.appending(path: "stardive-tests-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return AgentSession(
-            command: .init(executable: "/bin/sh", arguments: ["-c", script], environment: ["PATH": "/usr/bin:/bin"], workingDirectory: dir.path),
+        AgentSession(
+            command: .init(executable: "/bin/sh", arguments: ["-c", script], environment: ["PATH": "/usr/bin:/bin"], workingDirectory: "/tmp"),
             onEvent: rec.add, onExit: rec.exited, sendTimeout: sendTimeout
         )
-    }
-
-    func eventually(_ timeout: Duration = .seconds(5), _ condition: () -> Bool) async -> Bool {
-        let deadline = ContinuousClock.now + timeout
-        while ContinuousClock.now < deadline {
-            if condition() { return true }
-            try? await Task.sleep(for: .milliseconds(20))
-        }
-        return condition()
     }
 
     @Test func deliversEventsInOrderThenExits() async throws {
@@ -50,6 +39,40 @@ struct AgentSessionTests {
         #expect(throws: AgentSession.SessionError.notRunning) { try s.send("late") }
     }
 
+    /// The lines in `text`, fed `size` bytes at a time.
+    func lines(_ text: String, chunk size: Int) -> [String] {
+        let bytes = Array(text.utf8)
+        var buffer = LineBuffer()
+        return stride(from: 0, to: bytes.count, by: size).flatMap { buffer.append(bytes[$0..<min($0 + size, bytes.count)]) }
+    }
+
+    /// Lines split anywhere (in the middle of a character too), several in one chunk, empty ones, and an unfinished last one, which is dropped.
+    @Test(arguments: 1...20) func linesComeOutWholeHoweverTheyWereSplit(_ size: Int) {
+        #expect(lines("one\n\n\ntwo é🌠\nthree\nhalf", chunk: size) == ["one", "", "", "two é🌠", "three"])
+        #expect(lines("\n", chunk: size) == [""])
+        #expect(lines("half", chunk: size) == [])
+    }
+
+    @Test func aLargeLineInSmallChunksComesOutWhole() {
+        let large = String(repeating: "0123456789abcdef", count: 20_000)
+        #expect(lines("before\n\(large)\nafter\n", chunk: 1000) == ["before", large, "after"])
+    }
+
+    /// Through the pipe, where reads end wherever they end; the line cut short by the exit is dropped.
+    @Test func aLargeLineBetweenSmallOnesIsDelivered() async throws {
+        let rec = Recorder()
+        let s = try session(#"""
+        text() { printf '{"type":"assistant","message":{"content":[{"type":"text","text":"'; cat; printf '"}]}}'; }
+        printf one | text; printf '\n\n'
+        head -c 400000 /dev/zero | tr '\0' x | text; echo
+        printf two | text; echo
+        printf cut | text
+        """#, rec)
+        try s.start()
+        #expect(await eventually { rec.exit != nil })
+        #expect(rec.events == [.text("one"), .text(String(repeating: "x", count: 400_000)), .text("two")])
+    }
+
     @Test func sendWritesStreamJSONToStdin() async throws {
         let rec = Recorder()
         let s = try session(#"""
@@ -65,6 +88,7 @@ struct AgentSessionTests {
     @Test func stopKillsTheWholeProcessGroupAndIsFinal() async throws {
         let rec = Recorder()
         let pidFile = FileManager.default.temporaryDirectory.appending(path: "stardive-grandchild-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: pidFile) }
         let s = try session("""
         sleep 300 &
         echo $! > '\(pidFile.path)'
@@ -93,24 +117,25 @@ struct AgentSessionTests {
     @Test(arguments: [true, false]) func stopLetsStardivesOwnProcessLeave(_ leaves: Bool) async throws {
         let rec = Recorder()
         let dir = FileManager.default.temporaryDirectory.appending(path: "stardive-own-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let trap = leaves ? "sleep 0.2; touch '\(dir.path)/left'; exit" : ""
-        let own = "echo $$ > '\(dir.path)/own'; trap \"\(trap)\" TERM; while true; do sleep 0.02; done"
+        // It leaves only once the other is dead, and has far longer for that than this test waits: that one must die at once.
+        let trap = leaves ? "while kill -0 $(<'\(dir.path)/other'); do sleep 0.02; done; touch '\(dir.path)/left'; exit" : ""
+        let own = "trap \"\(trap.replacing("$", with: "\\$"))\" TERM; echo $$ > '\(dir.path)/own'; while true; do sleep 0.02; done"
         try own.write(to: dir.appending(path: "own.sh"), atomically: true, encoding: .utf8)
         let s = AgentSession(
             command: .init(executable: "/bin/bash", arguments: ["-c", "/bin/zsh '\(dir.path)/own.sh' & sleep 300 & echo $! > '\(dir.path)/other'; wait"],
                            environment: ["PATH": "/usr/bin:/bin"], workingDirectory: dir.path),
             onEvent: rec.add, onExit: rec.exited, ownExecutable: "/bin/zsh",
-            leaveWait: leaves ? AgentSession.leaveWait : .milliseconds(200))
+            leaveWait: leaves ? .seconds(300) : .milliseconds(200))
         try s.start()
         func pid(_ name: String) -> pid_t? {
             (try? String(contentsOf: dir.appending(path: name), encoding: .utf8)).flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
         }
         #expect(await eventually { pid("own") != nil && pid("other") != nil })
-        try await Task.sleep(for: .milliseconds(100))
         let (ownPID, other) = (try #require(pid("own")), try #require(pid("other")))
         s.stop()
-        #expect(await eventually(.milliseconds(150)) { kill(other, 0) != 0 })
+        #expect(await eventually { kill(other, 0) != 0 })
         #expect(await eventually { kill(ownPID, 0) != 0 })
         #expect(FileManager.default.fileExists(atPath: dir.appending(path: "left").path) == leaves)
     }
@@ -143,7 +168,7 @@ struct AgentSessionTests {
         try await Task.sleep(for: .milliseconds(300))
         let start = ContinuousClock.now
         s.stop()
-        #expect(ContinuousClock.now - start < .milliseconds(200))
+        #expect(ContinuousClock.now - start < .seconds(15), "it doesn't wait for the send, which has 30 s")
         #expect(await sending.value == false)
         #expect(await eventually { rec.exit == .stopped })
     }

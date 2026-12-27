@@ -32,8 +32,10 @@ struct AppFocus: FocusTracker {
     }
 }
 
-/// CoreAudio's per-process view (macOS 14+): who is using audio input or output right now.
+/// CoreAudio's per-process view (macOS 14+): who is using audio input right now.
 enum AudioProcesses {
+    /// Each property is a round trip to coreaudiod and a call asks every second, so a process that isn't capturing
+    /// (nearly all of them) costs only the one that says so.
     static func users() -> [AudioUser] {
         let system = AudioObjectID(kAudioObjectSystemObject)
         var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList,
@@ -43,11 +45,10 @@ enum AudioProcesses {
         var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
         guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &ids) == noErr else { return [] }
         return ids.compactMap { id in
-            guard let pid = property(id, kAudioProcessPropertyPID, pid_t(0)) else { return nil }
+            guard property(id, kAudioProcessPropertyIsRunningInput, UInt32(0)) == 1,
+                  let pid = property(id, kAudioProcessPropertyPID, pid_t(0)) else { return nil }
             return AudioUser(pid: pid, bundleID: bundleID(id),
-                             name: NSRunningApplication(processIdentifier: pid)?.localizedName ?? "",
-                             input: property(id, kAudioProcessPropertyIsRunningInput, UInt32(0)) == 1,
-                             output: property(id, kAudioProcessPropertyIsRunningOutput, UInt32(0)) == 1)
+                             name: NSRunningApplication(processIdentifier: pid)?.localizedName ?? "", input: true)
         }
     }
 

@@ -92,6 +92,7 @@ enum AgentPointer {
 }
 
 /// One click-through window per display. Visible to screen capture, so Claude and screen shares see the drawings.
+/// They exist only while something is drawn: each holds a full-screen backing store (~24 MB on a Retina display).
 @MainActor
 final class DrawingWindows {
     private var windows: [NSWindow] = []
@@ -105,14 +106,19 @@ final class DrawingWindows {
     }
 
     private func screensChanged() {
-        windows.forEach { $0.orderOut(nil) }
-        windows = []
+        closeWindows()
         show(drawings)
+    }
+
+    private func closeWindows() {
+        windows.forEach { $0.close() }
+        windows = []
     }
 
     func show(_ drawings: [Drawing]) {
         self.drawings = drawings
-        if windows.isEmpty, !drawings.isEmpty {
+        guard !drawings.isEmpty else { return closeWindows() }
+        if windows.isEmpty {
             windows = NSScreen.screens.map { screen in
                 let window = OverlayWindow.make(frame: screen.frame, title: "Stardive Drawings")
                 window.contentView = OverlayView(frame: NSRect(origin: .zero, size: screen.frame.size), origin: screen.displayBounds.origin)
@@ -121,7 +127,7 @@ final class DrawingWindows {
         }
         for window in windows {
             (window.contentView as? OverlayView)?.drawings = drawings
-            if drawings.isEmpty { window.orderOut(nil) } else { window.orderFrontRegardless() }
+            window.orderFrontRegardless()
         }
     }
 }

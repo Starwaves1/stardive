@@ -3,7 +3,8 @@ import Testing
 @testable import StardiveCore
 
 struct RunFilesTests {
-    let files = RunFiles(directory: FileManager.default.temporaryDirectory.appending(path: "stardive-run-\(UUID().uuidString)"))
+    let temporary = TemporaryPath()
+    var files: RunFiles { RunFiles(directory: temporary.url) }
 
     func mode(_ url: URL) throws -> Int? {
         try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
@@ -32,8 +33,7 @@ struct RunFilesTests {
                                                                  environment: [:], workingDirectory: "/tmp"),
                                    onEvent: { _ in }, onExit: SessionFactory.cleaningUp(written, with: files) { _ in ended.value = true })
         try session.start()
-        for _ in 0..<100 where !ended.value { try await Task.sleep(for: .milliseconds(20)) }
-        #expect(ended.value)
+        #expect(await eventually { ended.value })
         #expect(written.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
     }
 

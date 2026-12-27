@@ -88,7 +88,7 @@ struct SettingsForm: View {
                 Button("Reset Usage…", role: .destructive) { confirmingReset = true }
             }
             Section("Connectors and Claude Code (used only when you allow them)") {
-                if connectors.isEmpty { note("None found yet; Stardive checks `claude mcp list` once an hour.") }
+                if connectors.isEmpty { note("None found yet; Stardive checks `claude mcp list` when a task starts or Settings opens, at most once an hour.") }
                 ForEach(connectors, id: \.id) { connector in
                     HStack {
                         Toggle("\(connector.name), always", isOn: always(connector.id)).disabled(!connector.available)

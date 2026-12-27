@@ -74,7 +74,7 @@ public enum ActKit {
     def drag(from_x, from_y, to_x, to_y): return act("drag", from_x=from_x, from_y=from_y, to_x=to_x, to_y=to_y)
     def open_app(name): return act("open_app", name=name)
     def open_url(url): return act("open_url", url=url)
-    def wait(ms=500): return act("wait", ms=ms)
+    def wait(ms=500, fixed=False): return act("wait", ms=ms, fixed=fixed)
     def say(text, **style): return act("say", text=text, **style)
     def draw_shape(kind, x, y, **more): return act("draw_shape", kind=kind, x=x, y=y, **more)
     def draw_text(text, x, y, **more): return act("draw_text", text=text, x=x, y=y, **more)
