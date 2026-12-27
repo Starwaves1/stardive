@@ -44,6 +44,9 @@ public protocol Desktop: Sendable {
     /// The same, counting only changes inside `focus` (global points; nil: the frontmost window), so the user's own work on
     /// the display beside Claude's window never looks like the action still moving.
     func settle(display: UInt32, focus: CGRect?) async -> Settler.Outcome
+    /// Waits until the display has changed inside `focus` (as in `settle`) and then gone quiet, for `limit` at most. Without a
+    /// change signal it waits all of `limit`.
+    func waitForChange(display: UInt32, focus: CGRect?, limit: Duration) async throws -> AdaptiveWaiter.Outcome
     /// Changes a window and returns it as read back afterwards.
     func change(window app: String, title: String?, _ change: WindowChange) async throws -> WindowInfo
     /// Borrows the user's pointer for the click and puts it back where the user left it, activating the clicked window first: an
@@ -109,6 +112,10 @@ extension Desktop {
     public func actionWillStart(display: UInt32) async {}
     public func actionSkippedSettle(since start: Date) async {}
     public func settle(display: UInt32, focus: CGRect?) async -> Settler.Outcome { await settle(display: display) }
+    public func waitForChange(display: UInt32, focus: CGRect?, limit: Duration) async throws -> AdaptiveWaiter.Outcome {
+        try await Task.sleep(for: limit)
+        return .unavailable("this desktop has no change signal")
+    }
     public func press(at point: CGPoint) async -> Bool { false }
     public func app(at point: CGPoint) async -> TargetApp? { nil }
     public func wake(_ window: TargetApp) async -> Bool { false }
@@ -352,32 +359,106 @@ public enum FocusLoan {
         return await holds(within: wait, poll: poll) { focused() == saved }
     }
 
+    /// How long after `open -g` the app it opened may still come forward by itself.
+    public static let openingWatch: Duration = .milliseconds(800)
+    public static let openingPoll: Duration = .milliseconds(40)
+
     /// Watches an app `open -g` was just asked for until `done` (given the time so far): it may come forward by itself, and
     /// then `giveBack` returns focus to `saved`, the app the user was in. Once only, since a second time would be the user; and only
-    /// from the app opened, so any other app the user switches to meanwhile keeps focus.
-    public static func watchOpening(from saved: Int32?, poll: Duration = .milliseconds(40), focused: () -> Int32?,
-                                    isOpened: (Int32) -> Bool, giveBack: () async -> Void,
-                                    done: (Duration) async -> Bool) async throws {
+    /// from the app opened, so any other app the user switches to meanwhile keeps focus. Returns how much of `watch` is left for
+    /// `OpeningGuard`: none once focus was given back.
+    @discardableResult
+    public static func watchOpening(from saved: Int32?, for watch: Duration = Self.openingWatch, poll: Duration = Self.openingPoll,
+                                    focused: () -> Int32?, isOpened: (Int32) -> Bool, giveBack: () async -> Void,
+                                    done: (Duration) async -> Bool) async throws -> Duration {
         let start = ContinuousClock.now
         var gaveBack = false
         while true {
-            if !gaveBack, let front = focused(), front != saved, isOpened(front) {
+            if !gaveBack, isTaken(from: saved, by: focused(), isOpened) {
                 await giveBack()
                 gaveBack = true
             }
-            if await done(ContinuousClock.now - start) { return }
+            let elapsed = ContinuousClock.now - start
+            if await done(elapsed) { return gaveBack ? .zero : max(.zero, watch - elapsed) }
             try await Task.sleep(for: poll)
         }
     }
 
+    /// Whether the app being opened, and not one the user switched to, took focus from `saved`.
+    static func isTaken(from saved: Int32?, by front: Int32?, _ isOpened: (Int32) -> Bool) -> Bool {
+        front.map { $0 != saved && isOpened($0) } ?? false
+    }
+
     /// Polls `done` until it is true, at most `wait`; a cancelled task gets one look.
-    public static func holds(within wait: Duration, poll: Duration, _ done: () -> Bool) async -> Bool {
-        let deadline = ContinuousClock.now + wait
+    public static func holds(within wait: Duration, poll: Duration, clock: some Clock<Duration> = ContinuousClock(),
+                             _ done: () -> Bool) async -> Bool {
+        let deadline = clock.now.advanced(by: wait)
         while !done() {
-            guard ContinuousClock.now < deadline, !Task.isCancelled else { return false }
-            try? await Task.sleep(for: poll)
+            guard clock.now < deadline, !Task.isCancelled else { return false }
+            try? await clock.sleep(for: poll)
         }
         return true
+    }
+}
+
+/// Opens apps and links for Claude and answers once their window shows. An app may come forward later than that, so the rest of
+/// `FocusLoan.openingWatch` goes on in the background. Whatever moves focus on purpose stops that first, or the guard would take
+/// focus away from it.
+public actor OpeningGuard {
+    private var rest: Task<Void, Never>?
+
+    public init() {}
+
+    /// Runs `open`, then `FocusLoan.watchOpening` until `done`, then what is left of the watch in the background. `end` runs exactly
+    /// once, when the last of that is over, however it ends.
+    public func watch(from saved: Int32?, for watch: Duration = FocusLoan.openingWatch, poll: Duration = FocusLoan.openingPoll,
+                      focused: @escaping @Sendable () -> Int32?, isOpened: @escaping @Sendable (Int32) -> Bool,
+                      giveBack: @escaping @Sendable () async -> Void,
+                      open: @Sendable () throws -> Void, until done: @Sendable (Duration) async -> Bool,
+                      end: @escaping @Sendable () -> Void) async throws {
+        let left: Duration
+        do {
+            try open()
+            left = try await FocusLoan.watchOpening(from: saved, for: watch, poll: poll, focused: focused, isOpened: isOpened,
+                                                    giveBack: giveBack, done: done)
+        } catch {
+            end()
+            throw error
+        }
+        guard left > .zero else { return end() }
+        let before = rest
+        before?.cancel()
+        rest = Task {
+            defer { end() }
+            await before?.value
+            // Stopped, it takes one last look: focus lost since the look before would never go back.
+            guard await FocusLoan.holds(within: left, poll: poll, { FocusLoan.isTaken(from: saved, by: focused(), isOpened) }) else { return }
+            // In a task of its own: cut short by the stop, focus could still be on its way back when the next loan begins.
+            await Task { await giveBack() }.value
+        }
+    }
+
+    /// Ends the background watch now. Once this returns, its `end` has run and it never moves focus again.
+    public func stop() async {
+        rest?.cancel()
+        await rest?.value
+    }
+
+    /// Waits for the background watch to run its course, for a process about to exit.
+    public func finish() async { await rest?.value }
+}
+
+/// The frontmost window of the app a link opens in, as the window list has it.
+public struct LinkWindow: Sendable, Equatable {
+    public let number: UInt32
+    public let title: String?
+
+    public init(number: UInt32, title: String?) { (self.number, self.title) = (number, title) }
+
+    /// Whether the link opened: a browser that was already on screen shows a new window or title. One that shows neither (the
+    /// same page again) is taken to have after `FocusLoan.openingWatch`; sooner, the page before the link would pass for it.
+    public static func shows(_ now: LinkWindow?, before: LinkWindow?, after elapsed: Duration) -> Bool {
+        now != nil && (now != before || elapsed >= FocusLoan.openingWatch)
     }
 }
 

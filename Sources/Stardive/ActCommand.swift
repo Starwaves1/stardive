@@ -28,6 +28,8 @@ enum ActCommand {
             case "find_text": print(json(try await findText(desktop, seen, args)))
             default:
                 let out = await tools.call(tool, args)
+                // An app just opened may still come forward, and this process is what gives focus back.
+                await LiveDesktop.opening.finish()
                 let text = out.content.first?["text"]?.string ?? ""
                 guard !out.isError else { fail(text.replacingOccurrences(of: "Error: ", with: "")) }
                 if let step = StepSummary.describe(tool, args), !["wait", "looked"].contains(step) { _ = try? overlay.send(.step(step)) }

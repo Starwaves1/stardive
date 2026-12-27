@@ -57,6 +57,15 @@ actor RecordingDesktop: Desktop {
         return settle(display: display)
     }
 
+    struct Wait: Equatable { let display: UInt32, focus: CGRect?, limit: Duration }
+    var waits: [Wait] = []
+    var waited: AdaptiveWaiter.Outcome = .unchanged(after: 0.5, ignored: 0)
+    func waitEnds(_ outcome: AdaptiveWaiter.Outcome) { waited = outcome }
+    func waitForChange(display: UInt32, focus: CGRect?, limit: Duration) -> AdaptiveWaiter.Outcome {
+        waits.append(Wait(display: display, focus: focus, limit: limit))
+        return waited
+    }
+
     func change(window app: String, title: String?, _ change: WindowChange) throws -> WindowInfo {
         guard var window = windowList.first(where: { $0.app == app && (title == nil || $0.title == title) }) else {
             throw DesktopError("no \(app) window")
@@ -98,19 +107,17 @@ actor RecordingDesktop: Desktop {
         actions.append(loan.map { .lendFocus(combo, pid: $0.pid, window: $0.window) } ?? .key(combo))
         opened(by: combo)
     }
-    /// A shortcut that gives another window its app's focus, `after` a moment; a focus loan puts the user's window back at its end.
+    /// A shortcut that gives another window its app's focus, once that was looked at `afterLooks` times; a focus loan puts the user's window back at its end.
     /// `listed` is what the window list shows for it.
-    var opens: (combo: KeyCombo, window: TargetApp, listed: TargetApp, after: Duration)?
-    func set(opens window: TargetApp, on combo: KeyCombo, after: Duration = .zero, listed: TargetApp? = nil) {
-        opens = (combo, window, listed ?? window, after)
+    var opens: (combo: KeyCombo, window: TargetApp, listed: TargetApp, afterLooks: Int)?
+    private var opening: (window: TargetApp, listed: TargetApp, looksLeft: Int)?
+    func set(opens window: TargetApp, on combo: KeyCombo, afterLooks: Int = 0, listed: TargetApp? = nil) {
+        opens = (combo, window, listed ?? window, afterLooks)
     }
     private func opened(by combo: KeyCombo) {
         guard let opens, opens.combo == combo else { return }
-        guard opens.after > .zero else { return show(opens.window, listed: opens.listed) }
-        Task {
-            try? await Task.sleep(for: opens.after)
-            show(opens.window, listed: opens.listed)
-        }
+        guard opens.afterLooks > 0 else { return show(opens.window, listed: opens.listed) }
+        opening = (opens.window, opens.listed, opens.afterLooks)
     }
     private func show(_ window: TargetApp, listed: TargetApp) {
         live[window.window] = .some(listed)
@@ -165,7 +172,17 @@ actor RecordingDesktop: Desktop {
     /// Each app's key window, by pid; unknown when absent.
     var keyWindows: [Int32: UInt32] = [:]
     func set(keyWindow: UInt32, of pid: Int32) { keyWindows[pid] = keyWindow }
-    func focusedWindow(of pid: Int32) -> UInt32? { keyWindows[pid] }
+    func focusedWindow(of pid: Int32) -> UInt32? {
+        if let next = opening, next.window.pid == pid {
+            if next.looksLeft == 0 {
+                show(next.window, listed: next.listed)
+                opening = nil
+            } else {
+                opening?.looksLeft -= 1
+            }
+        }
+        return keyWindows[pid]
+    }
     /// Each app's focused field, by pid, when Accessibility can read it. Typing lands in it unless its app drops posted
     /// typing.
     var fields: [Int32: String] = [:]
@@ -439,6 +456,88 @@ struct SkipScreenshotTests {
         #expect(ContinuousClock.now - start >= .milliseconds(120))
         #expect(await desktop.shots.count == 1)
         #expect(await overlay.drawings.count == 4)
+    }
+}
+
+struct WaitToolTests {
+    let desktop = RecordingDesktop()
+    let sink = LogSink()
+    var tools: StardiveTools { tools(on: desktop) }
+
+    func tools(on desktop: any Desktop) -> StardiveTools {
+        StardiveTools(desktop: desktop, overlay: RecordingOverlay(), settle: .zero, seen: .testing, log: sink.write)
+    }
+
+    func text(_ out: ToolOutput) -> String { out.content.first?["text"]?.string ?? "" }
+
+    @Test func returnsOnceTheScreenSettlesAndSaysWhen() async {
+        await desktop.waitEnds(.settled(after: 0.64, ignored: 0))
+        let out = await tools.call("wait", ["ms": 5000])
+        #expect(text(out).hasPrefix("wait up to 5000 ms, changed and settled in 640 ms. Screenshot "))
+        #expect(out.content.contains { $0["type"] == "image" })
+        #expect(await desktop.waits == [.init(display: 1, focus: nil, limit: .seconds(5))])
+        #expect(await desktop.settleCount == 0)
+        #expect(sink.lines == ["wait up to 5000 ms, changed and settled in 640 ms"])
+    }
+
+    @Test(arguments: [(nil, 500), (1, 100), (60_000, 10_000)] as [(Int?, Int)])
+    func theLimitIsHalfASecondUnlessGivenAndStaysInRange(_ ms: Int?, _ limit: Int) async {
+        _ = await tools.call("wait", ms.map { ["ms": .number(Double($0))] } ?? [:])
+        #expect(await desktop.waits.map(\.limit) == [.milliseconds(limit)])
+    }
+
+    /// The user's own work beside Claude's window must not end Claude's wait.
+    @Test func watchesOnlyTheWindowClaudeWorksIn() async {
+        let window = TargetApp(pid: 7, bundleID: "com.apple.TextEdit", window: 70, bounds: CGRect(x: 100, y: 100, width: 600, height: 400))
+        await desktop.set(appWindow: window, named: "TextEdit")
+        let tools = tools
+        _ = await tools.call("open_app", ["name": "TextEdit"])
+        _ = await tools.call("wait", ["ms": 300])
+        #expect(await desktop.waits.map(\.focus) == [window.bounds])
+    }
+
+    @Test func aFixedWaitSleepsItAllWithoutWatching() async {
+        await desktop.waitEnds(.settled(after: 0.05, ignored: 0))
+        let start = ContinuousClock.now
+        let out = await tools.call("wait", ["ms": 150, "fixed": .bool(true)])
+        #expect(ContinuousClock.now - start >= .milliseconds(150))
+        #expect(text(out).hasPrefix("waited 150 ms. Screenshot "))
+        #expect(await desktop.waits.isEmpty)
+    }
+
+    /// The fixture desktop has no change signal, like a Mac without Screen Recording.
+    @Test func withoutAChangeSignalItWaitsInFullAndSaysSo() async throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "../../fixtures/textedit").standardized
+        let tools = tools(on: try FakeDesktop(path: fixture, actionLog: nil))
+        let start = ContinuousClock.now
+        let out = await tools.call("wait", ["ms": 150])
+        #expect(ContinuousClock.now - start >= .milliseconds(150))
+        #expect(text(out).hasPrefix("wait up to 150 ms, waited it all (screen-change signal unavailable)."))
+        #expect(!out.isError)
+    }
+
+    /// The wait is far longer than a busy Mac's delays.
+    @Test func stopEndsAWaitAtOnce() async throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "../../fixtures/textedit").standardized
+        let fake = try FakeDesktop(path: fixture, actionLog: nil)
+        let wait = Task { try await fake.waitForChange(display: 1, focus: nil, limit: .seconds(60)) }
+        wait.cancel()
+        await #expect(throws: CancellationError.self) { try await wait.value }
+    }
+
+    @Test func anUnchangedScreenIsntSentAgain() async {
+        await desktop.show(FrameSignature(display: 1, luma: [UInt8](repeating: 9, count: 256 * 160)))
+        let tools = tools
+        _ = await tools.call("screenshot", [:])
+        let out = await tools.call("wait", [:])
+        #expect(text(out).hasPrefix("wait up to 500 ms, no change in 500 ms. Screen unchanged on "))
+        #expect(!out.content.contains { $0["type"] == "image" })
+    }
+
+    @Test func theDefinitionOffersAFixedWait() {
+        let tool = StardiveTools.definitions.first { $0["name"]?.string == "wait" }
+        #expect(tool?["inputSchema"]?["properties"]?["fixed"]?["type"] == "boolean")
+        #expect(tool?["inputSchema"]?["required"]?.array?.isEmpty == true)
     }
 }
 

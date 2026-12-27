@@ -106,14 +106,12 @@ struct ClaudeCodeTests {
                                    onEvent: { _ in }, onExit: { _ in })
         try session.start()
         var tree: [pid_t] = []
-        for _ in 0..<100 where tree.count < 2 {
-            try await Task.sleep(for: .milliseconds(20))
+        #expect(await eventually {
             tree = ProcessTree.descendants(of: session.pid)
-        }
-        #expect(tree.count >= 2)
+            return tree.count >= 2
+        })
         session.stop()
-        try await Task.sleep(for: .milliseconds(200))
-        #expect(tree.allSatisfy { kill($0, 0) != 0 || isZombie($0) })
+        #expect(await eventually { tree.allSatisfy { kill($0, 0) != 0 || isZombie($0) } })
     }
 
     func isZombie(_ pid: pid_t) -> Bool {

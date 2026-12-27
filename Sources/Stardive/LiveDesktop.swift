@@ -27,9 +27,20 @@ struct LiveDesktop: Desktop {
         await changes.settle(display: display, focus: Self.cells(of: focus ?? Self.frontWindow()?.bounds, on: display))
     }
 
+    func waitForChange(display: UInt32, focus: CGRect?, limit: Duration) async throws -> AdaptiveWaiter.Outcome {
+        try await changes.waitForChange(display: display, focus: Self.cells(of: focus ?? Self.frontWindow()?.bounds, on: display), limit: limit)
+    }
+
     func actionWillStart(display: UInt32) async { await changes.actionWillStart(display: display) }
 
     func actionSkippedSettle(since start: Date) { changes.actionSkippedSettle(since: start) }
+
+    /// Starts watching the default display before the first action needs it. Without Screen Recording it does nothing, so
+    /// starting the MCP server never asks for it.
+    func warmUp() async {
+        guard CGPreflightScreenCaptureAccess(), let display = try? defaultDisplay() else { return }
+        await changes.warmUp(display: display.id)
+    }
 
     /// The settle grid's cells under `window` on `display`, or nil (everything counts) when it isn't there.
     private static func cells(of window: CGRect?, on display: UInt32) -> Set<Int>? {
@@ -189,6 +200,7 @@ struct LiveDesktop: Desktop {
             buttons.contains { CGEventSource.buttonState(.hidSystemState, button: $0) }
         }
         try await Self.awaitHisPause()
+        await Self.opening.stop()
         let saved = CGEvent(source: nil)?.location
         let savedApp = Self.focusedPID()
         var failure: Error?
@@ -586,15 +598,17 @@ struct LiveDesktop: Desktop {
 
     func focusedValue(of pid: Int32) async -> String? { WindowAX.focusedValue(pid: pid) }
 
-    /// Typing, to `pid` alone or (nil) as the frontmost app would get it.
+    /// Typing, to `pid` alone or (nil) as the frontmost app would get it. Every character is a key event of its own: apps differ in
+    /// what they make of one that carries several.
     private func type(_ text: String, to pid: pid_t?) async throws {
-        for char in text {
-            if char == "\n" || char == "\r" {
+        for step in TypingBurst.split(text) {
+            switch step {
+            case .burst(let characters):
+                for char in characters { try type(char, to: pid) }
+                try await Task.sleep(for: TypingBurst.pause)
+            case .newline:
                 try await key(KeyCombo(keyCode: 36), to: pid)
-                continue
             }
-            try type(char, to: pid)
-            try await Task.sleep(for: .milliseconds(8))
         }
     }
 
@@ -669,26 +683,30 @@ struct LiveDesktop: Desktop {
     /// needs none.)
     func openApp(_ name: String) async throws {
         if await window(ofApp: name, title: nil, within: .zero) != nil { return }
-        try await openKeepingFocus(["-g", "-a", name], named: name.lowercased(), failure: "no app named \(name)") {
+        try await openKeepingFocus(["-g", "-a", name], named: name.lowercased(), failure: "no app named \(name)") { _ in
             await window(ofApp: name, title: nil, within: .zero) != nil
         }
     }
 
-    /// Runs `open` with `arguments`, then waits for the window of the app it opens (`isShown`), handing focus back if that
-    /// app, which goes by `name`, comes forward meanwhile. What the user types goes straight to the user's app until then.
+    /// The watch over the last app or link opened, which outlives the call that opened it.
+    static let opening = OpeningGuard()
+
+    /// Runs `open` with `arguments`, then waits for the window of the app it opens (`isShown`, given the time so far). If that app,
+    /// which goes by `name`, comes forward meanwhile or shortly after, focus goes back. What the user types goes straight to the
+    /// user's app until then.
     private func openKeepingFocus(_ arguments: [String], named name: String?, failure: String,
-                                  until isShown: () async -> Bool) async throws {
+                                  until isShown: @Sendable (Duration) async -> Bool) async throws {
+        await Self.opening.stop()
         let saved = Self.focusedPID()
         let isRerouted = Self.reroute(around: name.flatMap(Self.runningPID) ?? 0)
-        defer { if isRerouted { HisKeys.shared.endReroute() } }
-        guard try Self.open(arguments) else { throw DesktopError(failure) }
-        try await FocusLoan.watchOpening(from: saved, focused: Self.focusedPID, isOpened: { pid in
+        try await Self.opening.watch(from: saved, focused: { Self.focusedPID() }, isOpened: { pid in
             name.map(Self.names(of: pid).contains) ?? false
-        }, giveBack: { await giveFocusBack(to: saved) }, done: { elapsed in
+        }, giveBack: { await giveFocusBack(to: saved) }, open: {
+            guard try Self.open(arguments) else { throw DesktopError(failure) }
+        }, until: { elapsed in
             if elapsed >= Self.launchWait { return true }
-            guard elapsed >= .milliseconds(800) else { return false }
-            return await isShown()
-        })
+            return await isShown(elapsed)
+        }, end: { if isRerouted { HisKeys.shared.endReroute() } })
     }
 
     /// How long a cold launch gets to show its first window.
@@ -808,9 +826,21 @@ struct LiveDesktop: Desktop {
     /// `open -g`: the URL opens in its app without bringing it forward. A browser may come forward all the same: focus then
     /// goes back to the app the user was in, as for `openApp`.
     func openURL(_ url: URL) async throws {
-        try await openKeepingFocus(["-g", url.absoluteString], named: Self.handlerID(of: url), failure: "could not open url") {
-            await window(forURL: url, within: .zero) != nil
+        let browser = Self.handlerID(of: url)
+        let before = linkWindow(of: browser)
+        try await openKeepingFocus(["-g", url.absoluteString], named: browser, failure: "could not open url") { elapsed in
+            LinkWindow.shows(linkWindow(of: browser), before: before, after: elapsed)
         }
+    }
+
+    /// The frontmost on-screen window of the app with bundle id `browser` (lowercased).
+    private func linkWindow(of browser: String?) -> LinkWindow? {
+        guard let browser else { return nil }
+        for w in Self.windowList() {
+            guard let window = target(w), window.bundleID?.lowercased() == browser else { continue }
+            return LinkWindow(number: window.window, title: w[kCGWindowName as String] as? String)
+        }
+        return nil
     }
 
     private func post(mouse type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int = 1) throws {
@@ -1431,6 +1461,8 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
     /// The Stardive app, once found. It outlives this watcher, so it is never looked up again.
     private var stardive: SCRunningApplication?
     private let queue = DispatchQueue(label: "stardive.settle")
+    /// Every start and stop of the stream goes through here, so an action that comes during `warmUp` shares its stream.
+    private let switching = SerialWork()
     private var capture: SCStream?
     private var display: UInt32?
     /// The last frame, to compare the next one with; nil until a stream's first frame.
@@ -1443,6 +1475,8 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
     /// A background input being checked for an effect; its frames stay out of the animation history.
     private var probing: BackgroundProbe?
     private var started = Date()
+    /// A `wait` under way and when it began; its frames stay out of the animation history, like a settle's.
+    private var waiting: (waiter: AdaptiveWaiter, since: Date)?
     private var lastError: String?
     /// Why the change stream couldn't start, if it couldn't.
     var failure: String? { lock.withLock { lastError } }
@@ -1454,11 +1488,22 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
     /// How long a fresh stream watches before an action: enough for three frames of a 10 fps spinner.
     static let baseline: TimeInterval = 0.3
 
+    /// Starts the stream ahead of the first action, unless one already did. A failure is left for that action to retry.
+    func warmUp(display id: UInt32) async {
+        do {
+            try await switching.run { [self] in
+                guard lock.withLock({ capture == nil }) else { return }
+                try await watch(id)
+                stopWhenIdle()
+            }
+        } catch {
+            StardiveLog.shared.write("mcp", "settle stream didn't warm up: \(error)")
+        }
+    }
+
     /// Before an action on `id`: what moves by itself there is known, and frames from here on are the action's own.
     func actionWillStart(display id: UInt32) async {
         guard (try? await watchRetrying(id)) != nil else { return }
-        // Counts as a use: the idle timer mustn't stop the stream under this action, and must once an action fails here.
-        stopWhenIdle()
         // The last action failed before its settle, so nothing was recorded since: watch afresh.
         lock.withLock {
             guard history.isFrozen else { return }
@@ -1518,6 +1563,39 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
         }
     }
 
+    /// Starting the stream counts toward `limit`.
+    func waitForChange(display id: UInt32, focus: Set<Int>?, limit: Duration) async throws -> AdaptiveWaiter.Outcome {
+        let start = Date()
+        let deadline = ContinuousClock.now + limit
+        do {
+            try await watchRetrying(id)
+        } catch {
+            try Task.checkCancellation()
+            lock.withLock { lastError = "\(error)" }
+            StardiveLog.shared.write("mcp", "settle stream unavailable, waiting in full: \(error)")
+            try await Task.sleep(until: deadline)
+            return .unavailable("\(error)")
+        }
+        lock.withLock {
+            waiting = (AdaptiveWaiter(cap: limit / .seconds(1), before: history.actionStarted(at: start), focus: focus), start)
+        }
+        defer {
+            lock.withLock { waiting = nil }
+            stopWhenIdle()
+        }
+        while true {
+            let outcome = lock.withLock { () -> AdaptiveWaiter.Outcome in
+                guard let waiter = waiting?.waiter else { return .waiting }
+                let now = Date()
+                let outcome = waiter.outcome(at: now.timeIntervalSince(start))
+                history.settled(waiter, outcome, at: now)
+                return outcome
+            }
+            if outcome != .waiting { return outcome }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+    }
+
     /// Runs `action` and says whether it visibly landed in `focus` (near `target`, for a click) within `window`. With no
     /// change signal (the stream won't start, or delivers no first frame) the action isn't run: `.skipped`. Its frames stay
     /// out of the history, so a late effect of the input is never taken for animation by the settle after it.
@@ -1540,22 +1618,26 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
             stopWhenIdle()
         }
         try await action()
-        try await Task.sleep(for: window)
-        return lock.withLock { probing?.landed == true } ? .changed : .unchanged
+        return try await BackgroundProbe.wait(upTo: window) { lock.withLock { probing?.landed == true } }
     }
 
     /// A stream can fail to start once (a display reconfiguring, capture being re-approved); try again before giving up.
     private func watchRetrying(_ wanted: UInt32) async throws {
-        do {
-            try await watch(wanted)
-        } catch {
-            StardiveLog.shared.write("mcp", "settle stream didn't start, retrying: \(error)")
-            await stop()
-            try await Task.sleep(for: .milliseconds(300))
-            try await watch(wanted)
+        try await switching.run { [self] in
+            do {
+                try await watch(wanted)
+            } catch {
+                StardiveLog.shared.write("mcp", "settle stream didn't start, retrying: \(error)")
+                await stop()
+                try await Task.sleep(for: .milliseconds(300))
+                try await watch(wanted)
+            }
+            // Counts as a use: the idle timer mustn't stop the stream under this action, and must once an action fails.
+            stopWhenIdle()
         }
     }
 
+    /// Only within `switching`, like `stop`.
     private func watch(_ wanted: UInt32) async throws {
         if lock.withLock({ display == wanted && capture != nil }) { return }
         await stop()
@@ -1612,8 +1694,11 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
         }
         Task { [weak self] in
             try? await Task.sleep(for: Self.idle)
-            guard let self, lock.withLock({ uses == ticket }) else { return }
-            await stop()
+            guard let self else { return }
+            try? await switching.run { [self] in
+                guard lock.withLock({ uses == ticket }) else { return }
+                await stop()
+            }
         }
     }
 
@@ -1646,12 +1731,16 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
             }
             let cells = last.withUnsafeBytes { DirtyCells.changed(from: $0, to: frame, bytesPerRow: bytesPerRow) }
             let t = now.timeIntervalSince(started)
+            if let since = waiting?.since { waiting?.waiter.frame(cells, at: now.timeIntervalSince(since)) }
             if probing != nil {
                 probing?.frame(cells)
                 return
             }
-            guard settler != nil else { return history.record(cells, at: now) }
-            settler?.frame(cells, at: t)
+            if settler != nil {
+                settler?.frame(cells, at: t)
+            } else if waiting == nil {
+                history.record(cells, at: now)
+            }
         }
     }
 }

@@ -12,6 +12,9 @@ final class FakePanel: CapturePanel {
     var keyDelay: Duration? = .zero
     var text = ""
     var strays: [String] = []
+    let clock: VirtualClock
+
+    init(clock: VirtualClock) { self.clock = clock }
 
     func show(_ listener: Listener) {
         events.append("show \(listener.rawValue)")
@@ -22,7 +25,7 @@ final class FakePanel: CapturePanel {
         events.append("focus")
         guard let keyDelay else { return }
         Task { @MainActor in
-            try? await Task.sleep(for: keyDelay)
+            await clock.sleep(keyDelay)
             self.isKey = true
         }
     }
@@ -53,8 +56,9 @@ final class FakeWispr: WisprLink {
     var pastes: [String] = ["open safari"]
     var pasteDelay: Duration? = .milliseconds(80)
     let panel: FakePanel
+    let clock: VirtualClock
 
-    init(panel: FakePanel) { self.panel = panel }
+    init(panel: FakePanel, clock: VirtualClock) { (self.panel, self.clock) = (panel, clock) }
 
     func startHandsFree() { calls.append("start") }
 
@@ -63,10 +67,10 @@ final class FakeWispr: WisprLink {
         guard let pasteDelay else { return }
         let pieces = pastes
         Task { @MainActor in
-            try? await Task.sleep(for: pasteDelay)
+            await clock.sleep(pasteDelay)
             for piece in pieces {
                 panel.paste(piece)
-                try? await Task.sleep(for: .milliseconds(10))
+                await clock.sleep(.milliseconds(10))
             }
         }
     }
@@ -94,6 +98,9 @@ final class FakeApple: Transcriber {
     private(set) var listening = false
     private var heard = ""
     private var stopping: FakeStop?
+    let clock: VirtualClock
+
+    init(clock: VirtualClock) { self.clock = clock }
 
     func start() throws {
         end(resolving: heard)
@@ -111,7 +118,7 @@ final class FakeApple: Transcriber {
         let stop = FakeStop()
         stopping = stop
         Task { @MainActor [finishDelay] in
-            try? await Task.sleep(for: finishDelay)
+            await clock.sleep(finishDelay)
             stop.resolve(text)
         }
         return Task { await stop.text() }
@@ -147,16 +154,21 @@ final class FakeStop {
     }
 }
 
-@MainActor
+@Suite(.inOrder) @MainActor
 struct PushToTalkTests {
-    let panel = FakePanel()
+    let clock = VirtualClock()
+    let panel: FakePanel
     let wispr: FakeWispr
     let focus = FakeFocus()
-    let apple = FakeApple()
+    let apple: FakeApple
     var engine = VoiceEngine.auto
     let lines = LogSink()
 
-    init() { wispr = FakeWispr(panel: panel) }
+    init() {
+        panel = FakePanel(clock: clock)
+        wispr = FakeWispr(panel: panel, clock: clock)
+        apple = FakeApple(clock: clock)
+    }
 
     var talk: PushToTalk { talk(pasteDeadline: .milliseconds(300)) }
 
@@ -171,18 +183,18 @@ struct PushToTalkTests {
         timing.poll = .milliseconds(5)
         timing.tap = tap
         let engine = engine
-        return PushToTalk(wispr: wispr, panel: panel, focus: focus, apple: apple, engine: { engine }, timing: timing, log: lines.write)
+        return PushToTalk(wispr: wispr, panel: panel, focus: focus, apple: apple, engine: { engine }, timing: timing,
+                          clock: clock.holdClock, log: lines.write)
     }
 
-    /// Waits for `condition`, polling, rather than betting on how long the event schedule takes under load.
-    func until(_ deadline: Duration = .milliseconds(500), _ condition: () -> Bool) async -> Bool {
-        let end = ContinuousClock.now + deadline
-        while !condition() {
-            guard ContinuousClock.now < end else { return false }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-        return true
+    /// Key-up, and time until its outcome.
+    func end(_ talk: PushToTalk) async throws -> PushToTalk.Outcome { try await clock.run { await talk.end() } }
+
+    func outcome(_ ending: Task<PushToTalk.Outcome, Never>?) async throws -> PushToTalk.Outcome? {
+        try await clock.run { await ending?.value }
     }
+
+    func released(_ talk: PushToTalk) async throws { try await clock.run { await talk.released() } }
 
     /// While the user holds, focus stays in the user's app (right ⌥ + a key must reach it); key-up focuses the panel before Wispr is
     /// stopped, so the paste lands there, then focus goes back to the app the user was in at key-up.
@@ -196,7 +208,7 @@ struct PushToTalkTests {
         #expect(wispr.calls == ["start"])
         #expect(apple.events.isEmpty)
         focus.frontPID = 42  // The user moved to another app mid-hold.
-        let heard = await talk.end()
+        let heard = try await end(talk)
         #expect(panel.events.prefix(3) == ["show Wispr", "conceal", "focus"])
         #expect(heard == .heard(PushToTalk.Heard("open safari", .wispr)))
         #expect(wispr.calls == ["start", "stop into panel"])
@@ -211,7 +223,7 @@ struct PushToTalkTests {
         wispr.pastes = ["open ", "safari ", "and search"]
         let talk = talk
         try talk.begin()
-        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari and search", .wispr)))
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("open safari and search", .wispr)))
     }
 
     /// Key-up conceals the pill at once (let go means off). No paste by the deadline: focus goes back, and a Wispr
@@ -221,12 +233,12 @@ struct PushToTalkTests {
         let talk = talk
         try talk.begin()
         let ending = Task { await talk.end() }
-        #expect(await ending.value == .nothing)
+        #expect(try await outcome(ending) == .nothing)
         #expect(!talk.holdsFocus)
         #expect(focus.restored == [42])
         #expect(panel.events.firstIndex(of: "conceal")! < panel.events.lastIndex(of: "hide")!)
         #expect(!talk.gatesInput)
-        try? await Task.sleep(for: .milliseconds(300))
+        await clock.advance(by: .milliseconds(300))
         #expect(panel.text.isEmpty)
         #expect(lines.lines.contains { $0.hasPrefix("no Wispr text within") })
     }
@@ -235,7 +247,7 @@ struct PushToTalkTests {
         wispr.pasteDelay = nil
         let talk = talk
         try talk.begin()
-        #expect(await talk.end() == .nothing)
+        #expect(try await end(talk) == .nothing)
         #expect(!panel.visible)
         #expect(focus.restored == [42])
         #expect(!talk.holdsFocus)
@@ -247,7 +259,7 @@ struct PushToTalkTests {
         let talk = talk
         try talk.begin()
         focus.stardiveActive = false
-        _ = await talk.end()
+        _ = try await end(talk)
         #expect(focus.restored.isEmpty)
         #expect(!talk.holdsFocus)
         #expect(!panel.visible)
@@ -259,7 +271,7 @@ struct PushToTalkTests {
         apple.transcript = ""
         let talk = talk
         try talk.begin()
-        #expect(await talk.end() == .nothing)
+        #expect(try await end(talk) == .nothing)
         #expect(!panel.visible)
     }
 
@@ -268,7 +280,7 @@ struct PushToTalkTests {
         let talk = talk
         #expect(try talk.begin() == .apple)
         #expect(!talk.holdsFocus)
-        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari please", .apple)))
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("open safari please", .apple)))
         #expect(wispr.calls.isEmpty)
         #expect(panel.events == ["show Apple", "conceal", "hide"])
         #expect(focus.restored.isEmpty)
@@ -296,7 +308,7 @@ struct PushToTalkTests {
         panel.keyDelay = .milliseconds(120)
         let talk = talk
         try talk.begin()
-        #expect(await talk.end().heard?.listener == .wispr)
+        #expect(try await end(talk).heard?.listener == .wispr)
         #expect(wispr.calls == ["start", "stop into panel"])
     }
 
@@ -306,7 +318,7 @@ struct PushToTalkTests {
         panel.keyDelay = nil
         let talk = talk
         try talk.begin()
-        #expect(await talk.end() == .nothing)
+        #expect(try await end(talk) == .nothing)
         #expect(panel.events.filter { $0 == "focus" }.count >= 3)
         #expect(wispr.calls == ["start"])
         #expect(!panel.visible)
@@ -317,7 +329,7 @@ struct PushToTalkTests {
         wispr.pastes = ["open safari and search for cats"]
         try talk.begin()
         #expect(wispr.calls == ["start", "start"])
-        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari and search for cats", .wispr)))
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("open safari and search for cats", .wispr)))
         #expect(wispr.calls == ["start", "start", "stop into panel"])
         #expect(panel.strays.isEmpty)
     }
@@ -328,7 +340,7 @@ struct PushToTalkTests {
         let talk = talk
         try talk.begin()
         talk.cancel()
-        await talk.released()
+        try await released(talk)
         #expect(wispr.calls == ["start"])
         #expect(!talk.holdsFocus)
         #expect(focus.restored == [42])
@@ -341,11 +353,11 @@ struct PushToTalkTests {
         talk.cancel()
         #expect(apple.events == ["cancel"])
         #expect(!panel.visible)
-        await talk.released()
+        try await released(talk)
         #expect(wispr.calls == ["start", "stop into panel"])
         #expect(focus.restored == [42])
         #expect(panel.strays.isEmpty)
-        #expect(await talk.end() == .dropped)
+        #expect(try await end(talk) == .dropped)
     }
 
     /// Pressing again while the last hold still waits for Wispr: Stardive is frontmost then, and the app the user came from
@@ -355,14 +367,14 @@ struct PushToTalkTests {
         let talk = talk
         try talk.begin()
         let first = Task { await talk.end() }
-        try? await Task.sleep(for: .milliseconds(50))
+        await clock.advance(by: .milliseconds(50))
         focus.frontPID = 7
         wispr.pasteDelay = .milliseconds(50)
         try talk.begin()
         #expect(panel.visible)
-        try? await Task.sleep(for: .milliseconds(150))  // Past restartGrace, so Wispr started for this hold.
-        #expect(await talk.end().heard?.listener == .wispr)
-        _ = await first.value
+        await clock.advance(by: .milliseconds(150))  // Past restartGrace, so Wispr started for this hold.
+        #expect(try await end(talk).heard?.listener == .wispr)
+        _ = try await outcome(first)
         #expect(focus.restored == [42])
     }
 
@@ -374,18 +386,18 @@ struct PushToTalkTests {
         try talk.begin()
         #expect(talk.gatesInput)
         let ending = Task { await talk.end() }
-        try? await Task.sleep(for: .milliseconds(60))
+        await clock.advance(by: .milliseconds(60))
         #expect(talk.gatesInput)
-        _ = await ending.value
+        _ = try await outcome(ending)
         #expect(!talk.gatesInput)
 
         wispr.isRunning = true
         wispr.pasteDelay = nil
         try talk.begin()
         let wisprEnding = Task { await talk.end() }
-        try? await Task.sleep(for: .milliseconds(60))
+        await clock.advance(by: .milliseconds(60))
         #expect(talk.gatesInput)
-        _ = await wisprEnding.value
+        _ = try await outcome(wisprEnding)
         #expect(!talk.gatesInput)
     }
 
@@ -405,9 +417,9 @@ struct PushToTalkTests {
         apple.finishDelay = .seconds(30)
         let talk = talk
         try talk.begin()
-        let started = ContinuousClock.now
-        #expect(await talk.end() == .nothing)
-        #expect(ContinuousClock.now - started < .seconds(2))
+        let started = clock.now
+        #expect(try await end(talk) == .nothing)
+        #expect(clock.now - started < .seconds(2))
         #expect(!panel.visible)
         #expect(lines.lines.contains { $0.hasPrefix("no transcript within") })
     }
@@ -421,13 +433,13 @@ struct PushToTalkTests {
         let talk = talk
         try talk.begin()
         let first = Task { await talk.end() }
-        try? await Task.sleep(for: .milliseconds(30))
+        await clock.advance(by: .milliseconds(30))
         apple.transcript = "and search for cats"
         try talk.begin()
         #expect(panel.visible)
         #expect(talk.listener == .apple)
-        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari please and search for cats", .apple)))
-        #expect(await first.value == .dropped)
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("open safari please and search for cats", .apple)))
+        #expect(try await outcome(first) == .dropped)
         #expect(!panel.visible)
         #expect(talk.listener == nil)
         #expect(!talk.gatesInput)
@@ -442,14 +454,14 @@ struct PushToTalkTests {
         let talk = talk
         try talk.begin()
         let first = talk.keyUp()
-        if gapMilliseconds > 0 { try? await Task.sleep(for: .milliseconds(gapMilliseconds)) }
+        if gapMilliseconds > 0 { await clock.advance(by: .milliseconds(gapMilliseconds)) }
         apple.transcript = "and search for cats"
         try talk.begin()
-        try? await Task.sleep(for: .milliseconds(30))
+        await clock.advance(by: .milliseconds(30))
         #expect(apple.listening)
         #expect(apple.events == ["start", "stop", "start"])
-        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari please and search for cats", .apple)))
-        #expect(await first?.value == .dropped)
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("open safari please and search for cats", .apple)))
+        #expect(try await outcome(first) == .dropped)
     }
 
     /// Wispr had pasted (still settling) when the user pressed again: that text leads the new hold's paste.
@@ -457,11 +469,11 @@ struct PushToTalkTests {
         let talk = talk
         try talk.begin()
         let first = Task { await talk.end() }
-        while panel.text.isEmpty { try? await Task.sleep(for: .milliseconds(2)) }
+        #expect(await clock.until { !panel.text.isEmpty })
         wispr.pastes = ["search for cats"]
         try talk.begin()
-        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari search for cats", .wispr)))
-        #expect(await first.value == .dropped)
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("open safari search for cats", .wispr)))
+        #expect(try await outcome(first) == .dropped)
         #expect(focus.restored == [42])
     }
 
@@ -473,18 +485,18 @@ struct PushToTalkTests {
         let talk = talk
         try talk.begin()
         let first = Task { await talk.end() }
-        try? await Task.sleep(for: .milliseconds(40))
+        await clock.advance(by: .milliseconds(40))
         #expect(wispr.calls == ["start", "stop into panel"])
         wispr.pastes = ["search for cats"]
         wispr.pasteDelay = .milliseconds(20)
         try talk.begin()
         #expect(wispr.calls == ["start", "stop into panel"])
-        try? await Task.sleep(for: .milliseconds(150))
+        await clock.advance(by: .milliseconds(150))
         #expect(wispr.calls == ["start", "stop into panel", "start"])
         #expect(lines.lines.contains("an earlier hold's paste landed before Wispr restarted"))
         #expect(panel.text.isEmpty)
-        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari search for cats", .wispr)))
-        #expect(await first.value == .dropped)
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("open safari search for cats", .wispr)))
+        #expect(try await outcome(first) == .dropped)
         #expect(panel.strays.isEmpty)
     }
 
@@ -495,18 +507,18 @@ struct PushToTalkTests {
         let talk = talk(pasteDeadline: .seconds(1))
         try talk.begin()
         let first = Task { await talk.end() }
-        try? await Task.sleep(for: .milliseconds(40))
+        await clock.advance(by: .milliseconds(40))
         wispr.pastes = ["search for cats"]
         // Lands after the last hold's paste however late this hold's stop comes: Wispr pastes in stop order.
         wispr.pasteDelay = .milliseconds(350)
         try talk.begin()
-        #expect(await until { wispr.calls.count == 3 })
+        #expect(await clock.until { wispr.calls.count == 3 })
         #expect(wispr.calls == ["start", "stop into panel", "start"])
         #expect(panel.text.isEmpty)
-        let started = ContinuousClock.now
-        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari search for cats", .wispr)))
-        #expect(ContinuousClock.now - started < .milliseconds(700))  // Its own paste (~400 ms), not the 1 s deadline.
-        #expect(await first.value == .dropped)
+        let started = clock.now
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("open safari search for cats", .wispr)))
+        #expect(clock.now - started < .milliseconds(700))  // Its own paste (~400 ms), not the 1 s deadline.
+        #expect(try await outcome(first) == .dropped)
         #expect(panel.strays.isEmpty)
     }
 
@@ -517,11 +529,11 @@ struct PushToTalkTests {
         let talk = talk
         try talk.begin()
         let first = Task { await talk.end() }
-        try? await Task.sleep(for: .milliseconds(30))
+        await clock.advance(by: .milliseconds(30))
         try talk.begin()
-        try? await Task.sleep(for: .milliseconds(30))
-        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari", .wispr)))
-        #expect(await first.value == .dropped)
+        await clock.advance(by: .milliseconds(30))
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("open safari", .wispr)))
+        #expect(try await outcome(first) == .dropped)
         #expect(wispr.calls == ["start", "stop into panel"])
         #expect(focus.restored == [42])
         #expect(!talk.holdsFocus)
@@ -541,8 +553,8 @@ struct PushToTalkTests {
         #expect(talk.listener == .wispr)
         #expect(lines.lines.contains("pressed again while the last hold was finishing; its words lead this hold's message"))
         // The first hold's Wispr was never stopped: it kept listening, and the one paste has both holds' words.
-        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari", .wispr)))
-        #expect(await first?.value == .dropped)
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("open safari", .wispr)))
+        #expect(try await outcome(first) == .dropped)
         #expect(wispr.calls == ["start", "start", "stop into panel"])
     }
 
@@ -553,16 +565,16 @@ struct PushToTalkTests {
         let talk = talk(pasteDeadline: .seconds(1))
         try talk.begin()
         talk.cancel()
-        try? await Task.sleep(for: .milliseconds(30))
+        await clock.advance(by: .milliseconds(30))
         #expect(wispr.calls == ["start", "stop into panel"])
         wispr.pastes = ["search for cats"]
         wispr.pasteDelay = .milliseconds(100)
         try talk.begin()
-        #expect(await until { wispr.calls.count == 3 })
+        #expect(await clock.until { wispr.calls.count == 3 })
         #expect(wispr.calls == ["start", "stop into panel", "start"])
-        #expect(await until(.seconds(1)) { lines.lines.contains("discarded a cancelled hold's paste that landed during this hold") })
+        #expect(await clock.until(within: .seconds(1)) { lines.lines.contains("discarded a cancelled hold's paste that landed during this hold") })
         #expect(panel.text.isEmpty)
-        #expect(await talk.end() == .heard(PushToTalk.Heard("search for cats", .wispr)))
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("search for cats", .wispr)))
         #expect(panel.strays.isEmpty)
     }
 
@@ -573,17 +585,17 @@ struct PushToTalkTests {
         let talk = talk
         try talk.begin()
         talk.cancel()
-        try? await Task.sleep(for: .milliseconds(20))
+        await clock.advance(by: .milliseconds(20))
         #expect(wispr.calls == ["start", "stop into panel"])
         wispr.pastes = ["search for cats"]
         wispr.pasteDelay = .milliseconds(30)
         try talk.begin()
         #expect(wispr.calls == ["start", "stop into panel"])
-        try? await Task.sleep(for: .milliseconds(140))
+        await clock.advance(by: .milliseconds(140))
         #expect(wispr.calls == ["start", "stop into panel", "start"])
         #expect(lines.lines.contains("an earlier hold's paste landed before Wispr restarted"))
         #expect(panel.text.isEmpty)
-        #expect(await talk.end() == .heard(PushToTalk.Heard("search for cats", .wispr)))
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("search for cats", .wispr)))
         #expect(panel.strays.isEmpty)
     }
 
@@ -594,18 +606,18 @@ struct PushToTalkTests {
         let talk = talk
         try talk.begin()
         talk.cancel()
-        try? await Task.sleep(for: .milliseconds(30))
+        await clock.advance(by: .milliseconds(30))
         #expect(wispr.calls == ["start", "stop into panel"])
         // Past restartGrace (counted from the stop, up to 30 ms after the cancel), within the cancelled hold's paste deadline.
-        try? await Task.sleep(for: .milliseconds(190))
+        await clock.advance(by: .milliseconds(190))
         wispr.pastes = ["search for cats"]
         wispr.pasteDelay = .milliseconds(30)
         try talk.begin()
         #expect(wispr.calls == ["start", "stop into panel", "start"])
-        try? await Task.sleep(for: .milliseconds(30))
-        let started = ContinuousClock.now
-        #expect(await talk.end() == .heard(PushToTalk.Heard("search for cats", .wispr)))
-        #expect(ContinuousClock.now - started < .milliseconds(290))  // Its own paste, not the deadline.
+        await clock.advance(by: .milliseconds(30))
+        let started = clock.now
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("search for cats", .wispr)))
+        #expect(clock.now - started < .milliseconds(290))  // Its own paste, not the deadline.
         #expect(lines.lines.contains("a cancelled hold's paste never landed; what lands after this hold's stop is this hold's"))
         #expect(panel.strays.isEmpty)
     }
@@ -616,16 +628,16 @@ struct PushToTalkTests {
         let talk = talk
         try talk.begin()
         let first = Task { await talk.end() }
-        try? await Task.sleep(for: .milliseconds(20))
+        await clock.advance(by: .milliseconds(20))
         #expect(wispr.calls == ["start", "stop into panel"])
         talk.cancel()
-        #expect(await first.value == .dropped)
+        #expect(try await outcome(first) == .dropped)
         wispr.pastes = ["search for cats"]
         wispr.pasteDelay = .milliseconds(100)
         try talk.begin()
-        try? await Task.sleep(for: .milliseconds(300))
+        await clock.advance(by: .milliseconds(300))
         #expect(panel.text.isEmpty)
-        #expect(await talk.end() == .heard(PushToTalk.Heard("search for cats", .wispr)))
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("search for cats", .wispr)))
         #expect(panel.strays.isEmpty)
     }
 
@@ -633,7 +645,7 @@ struct PushToTalkTests {
     @Test func abandonStopsWisprWithoutTakingFocus() async throws {
         let talk = talk
         try talk.begin()
-        let started = ContinuousClock.now
+        let started = clock.now
         talk.abandon()
         #expect(wispr.calls == ["start", "stop elsewhere"])
         #expect(!panel.visible)
@@ -641,9 +653,9 @@ struct PushToTalkTests {
         #expect(talk.listener == nil)
         #expect(!talk.holdsFocus)
         #expect(!talk.gatesInput)
-        await talk.released()
-        #expect(await talk.end() == .dropped)
-        #expect(ContinuousClock.now - started < .milliseconds(100))
+        try await released(talk)
+        #expect(try await end(talk) == .dropped)
+        #expect(clock.now - started < .milliseconds(100))
         #expect(focus.restored.isEmpty)
         talk.abandon()
         #expect(wispr.calls == ["start", "stop elsewhere"])
@@ -658,7 +670,7 @@ struct PushToTalkTests {
         #expect(!apple.listening)
         #expect(panel.events == ["show Apple", "hide"])
         #expect(!talk.gatesInput)
-        #expect(await talk.end() == .dropped)
+        #expect(try await end(talk) == .dropped)
     }
 
     /// Pressed again right after a chord: whatever the abandoned Wispr pastes isn't taken for this hold's words.
@@ -673,10 +685,10 @@ struct PushToTalkTests {
         wispr.pastes = ["search for cats"]
         try talk.begin()
         #expect(wispr.calls == ["start", "stop elsewhere"])
-        #expect(await until { wispr.calls.count == 3 })
-        // The abandoned paste lands before this hold lets go, however late a loaded machine runs it.
-        #expect(await until { panel.strays == ["ignored"] })
-        #expect(await talk.end() == .heard(PushToTalk.Heard("search for cats", .wispr)))
+        #expect(await clock.until { wispr.calls.count == 3 })
+        // The abandoned paste lands before this hold lets go.
+        #expect(await clock.until { panel.strays == ["ignored"] })
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("search for cats", .wispr)))
         #expect(panel.strays == ["ignored"])
         #expect(!talk.holdsFocus)
     }
@@ -688,13 +700,13 @@ struct PushToTalkTests {
         let talk = talk(pasteDeadline: .seconds(1))
         try talk.begin()
         let first = Task { await talk.end() }
-        #expect(await until { talk.holdsFocus && panel.isKey && wispr.calls.count == 2 })
+        #expect(await clock.until { talk.holdsFocus && panel.isKey && wispr.calls.count == 2 })
         try talk.begin()
         talk.abandon()
         #expect(!panel.visible)
         #expect(talk.holdsFocus)
         #expect(talk.gatesInput)
-        #expect(await first.value == .heard(PushToTalk.Heard("open safari", .wispr)))
+        #expect(try await outcome(first) == .heard(PushToTalk.Heard("open safari", .wispr)))
         #expect(wispr.calls == ["start", "stop into panel"])
         #expect(panel.strays.isEmpty)
         #expect(!talk.holdsFocus)
@@ -709,13 +721,13 @@ struct PushToTalkTests {
         let talk = talk(pasteDeadline: .seconds(1))
         try talk.begin()
         let first = Task { await talk.end() }
-        #expect(await until { talk.holdsFocus && panel.isKey && wispr.calls.count == 2 })
+        #expect(await clock.until { talk.holdsFocus && panel.isKey && wispr.calls.count == 2 })
         try talk.begin()
-        #expect(await until { wispr.calls.count == 3 })
+        #expect(await clock.until { wispr.calls.count == 3 })
         wispr.pastes = ["shortcut noise"]
         talk.abandon()
-        #expect(await first.value == .heard(PushToTalk.Heard("open safari", .wispr)))
-        await talk.released()
+        #expect(try await outcome(first) == .heard(PushToTalk.Heard("open safari", .wispr)))
+        try await released(talk)
         #expect(wispr.calls == ["start", "stop into panel", "start", "stop into panel"])
         #expect(panel.strays.isEmpty)
         #expect(panel.text.isEmpty)
@@ -731,7 +743,7 @@ struct PushToTalkTests {
         #expect(!talk.holdsFocus)
         talk.cancel()
         #expect(talk.holdsFocus)
-        await talk.released()
+        try await released(talk)
         #expect(wispr.calls == ["start", "stop into panel"])
         #expect(panel.strays.isEmpty)
         #expect(focus.restored == [42])
@@ -743,9 +755,9 @@ struct PushToTalkTests {
         focus.frontPID = 7
         let talk = talk(pasteDeadline: .seconds(3), tap: .milliseconds(350))
         try talk.begin()
-        let start = ContinuousClock.now
-        #expect(await talk.end() == .dropped)
-        #expect(ContinuousClock.now - start < .seconds(1))
+        let start = clock.now
+        #expect(try await end(talk) == .dropped)
+        #expect(clock.now - start < .seconds(1))
         #expect(wispr.calls == ["start", "stop elsewhere"])
         #expect(!panel.events.contains("focus"))
         #expect(!talk.gatesInput)
@@ -758,12 +770,12 @@ struct PushToTalkTests {
         wispr.pastes = ["real words"]
         let talk = talk(pasteDeadline: .milliseconds(300), tap: .milliseconds(60))
         try talk.begin()
-        try await Task.sleep(for: .milliseconds(80))
+        await clock.advance(by: .milliseconds(80))
         let first = Task { await talk.end() }
-        try? await Task.sleep(for: .milliseconds(10))
+        await clock.advance(by: .milliseconds(10))
         try talk.begin()
-        let second = await talk.end()
-        #expect([await first.value, second].compactMap(\.heard?.text) == ["real words"])
+        let second = try await end(talk)
+        #expect([try await outcome(first), second].compactMap { $0?.heard?.text } == ["real words"])
         #expect(panel.strays.isEmpty)
     }
 
@@ -773,18 +785,18 @@ struct PushToTalkTests {
         wispr.pasteDelay = .milliseconds(250)
         let talk = talk(pasteDeadline: .seconds(1), tap: .milliseconds(60))
         try talk.begin()
-        try await Task.sleep(for: .milliseconds(80))
+        await clock.advance(by: .milliseconds(80))
         var outcomes = [Task { await talk.end() }]
-        #expect(await until { wispr.calls.last == "stop into panel" })
+        #expect(await clock.until { wispr.calls.last == "stop into panel" })
         wispr.pastes = []
         for _ in 0..<taps {
             try talk.begin()
-            try? await Task.sleep(for: .milliseconds(10))
+            await clock.advance(by: .milliseconds(10))
             outcomes.append(Task { await talk.end() })
-            try? await Task.sleep(for: .milliseconds(30))
+            await clock.advance(by: .milliseconds(30))
         }
         var heard: [String] = []
-        for outcome in outcomes { if let text = await outcome.value.heard?.text { heard.append(text) } }
+        for ending in outcomes { if let text = try await outcome(ending)?.heard?.text { heard.append(text) } }
         #expect(heard == ["real words"])
         #expect(panel.strays.isEmpty)
     }
@@ -795,19 +807,19 @@ struct PushToTalkTests {
         wispr.pastes = ["real words"]
         let talk = talk(pasteDeadline: .milliseconds(300), tap: .milliseconds(60))
         try talk.begin()
-        try await Task.sleep(for: .milliseconds(80))
-        #expect(await talk.end() == .nothing)
+        await clock.advance(by: .milliseconds(80))
+        #expect(try await end(talk) == .nothing)
         panel.keyDelay = .zero
         try talk.begin()
-        #expect(await talk.end() == .heard(PushToTalk.Heard("real words", .wispr)))
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("real words", .wispr)))
         #expect(panel.strays.isEmpty)
     }
 
     @Test func aHoldLongerThanATapIsHeard() async throws {
         let talk = talk(pasteDeadline: .milliseconds(300), tap: .milliseconds(20))
         try talk.begin()
-        try await Task.sleep(for: .milliseconds(40))
-        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari", .wispr)))
+        await clock.advance(by: .milliseconds(40))
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("open safari", .wispr)))
     }
 
     @Test func defaultTimingSettlesFastButWaitsForSlowWispr() {
@@ -826,12 +838,12 @@ struct PushToTalkTests {
         let talk = talk
         try talk.begin()
         let first = Task { await talk.end() }
-        try? await Task.sleep(for: .milliseconds(30))
+        await clock.advance(by: .milliseconds(30))
         #expect(wispr.calls == ["start"])
         wispr.pastes = ["open safari and search for cats"]
         try talk.begin()
-        #expect(await talk.end() == .heard(PushToTalk.Heard("open safari and search for cats", .wispr)))
-        #expect(await first.value == .dropped)
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("open safari and search for cats", .wispr)))
+        #expect(try await outcome(first) == .dropped)
     }
 
     /// A press that fails to start doesn't leave the first hold's words waiting to lead some later message.
@@ -841,15 +853,15 @@ struct PushToTalkTests {
         let talk = talk
         try talk.begin()
         let first = Task { await talk.end() }
-        try? await Task.sleep(for: .milliseconds(30))
+        await clock.advance(by: .milliseconds(30))
         apple.failure = DesktopError("no mic")
         #expect(throws: DesktopError.self) { try talk.begin() }
         apple.failure = nil
-        _ = await first.value
+        _ = try await outcome(first)
         apple.transcript = "and search for cats"
         apple.finishDelay = .zero
         try talk.begin()
-        #expect(await talk.end() == .heard(PushToTalk.Heard("and search for cats", .apple)))
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("and search for cats", .apple)))
     }
 
     /// A cancel drops what earlier holds carried as well.
@@ -859,14 +871,14 @@ struct PushToTalkTests {
         let talk = talk
         try talk.begin()
         let first = Task { await talk.end() }
-        try? await Task.sleep(for: .milliseconds(30))
+        await clock.advance(by: .milliseconds(30))
         try talk.begin()
         talk.cancel()
-        #expect(await first.value == .dropped)
+        #expect(try await outcome(first) == .dropped)
         apple.transcript = "and search for cats"
         apple.finishDelay = .zero
         try talk.begin()
-        #expect(await talk.end() == .heard(PushToTalk.Heard("and search for cats", .apple)))
+        #expect(try await end(talk) == .heard(PushToTalk.Heard("and search for cats", .apple)))
     }
 
     /// Stop or Esc Esc after key-up, while the words are still coming: nothing is sent and the pill goes at once.
@@ -876,10 +888,10 @@ struct PushToTalkTests {
         let talk = talk
         try talk.begin()
         let ending = Task { await talk.end() }
-        try? await Task.sleep(for: .milliseconds(30))
+        await clock.advance(by: .milliseconds(30))
         talk.cancel()
         #expect(!panel.visible)
-        #expect(await ending.value == .dropped)
+        #expect(try await outcome(ending) == .dropped)
         #expect(!talk.gatesInput)
     }
 
@@ -889,14 +901,14 @@ struct PushToTalkTests {
         let talk = talk
         try talk.begin()
         talk.cancel()
-        try? await Task.sleep(for: .milliseconds(30))
+        await clock.advance(by: .milliseconds(30))
         #expect(wispr.calls == ["start", "stop into panel"])
         #expect(talk.holdsFocus)
         talk.cancel()
         #expect(!talk.holdsFocus)
         #expect(!talk.gatesInput)
         #expect(focus.restored == [42])
-        await talk.released()
+        try await released(talk)
         #expect(focus.restored == [42])
     }
 
@@ -910,7 +922,7 @@ struct PushToTalkTests {
         #expect(wispr.calls == ["start", "stop elsewhere"])
         #expect(focus.restored == [42])
         #expect(!talk.holdsFocus)
-        await talk.released()
+        try await released(talk)
         #expect(wispr.calls == ["start", "stop elsewhere"])
     }
 
@@ -919,11 +931,11 @@ struct PushToTalkTests {
         let talk = talk
         try talk.begin()
         let ending = Task { await talk.end() }
-        try? await Task.sleep(for: .milliseconds(60))
+        await clock.advance(by: .milliseconds(60))
         talk.cancel()
         #expect(!panel.visible)
-        #expect(await ending.value == .dropped)
-        await talk.released()
+        #expect(try await outcome(ending) == .dropped)
+        try await released(talk)
         #expect(!talk.holdsFocus)
         #expect(focus.restored == [42])
         #expect(panel.strays.isEmpty)
