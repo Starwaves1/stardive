@@ -33,6 +33,8 @@ struct LiveDesktop: Desktop {
 
     func actionWillStart(display: UInt32) async { await changes.actionWillStart(display: display) }
 
+    func actionSkippedSettle(since start: Date) { changes.actionSkippedSettle(since: start) }
+
     /// Starts watching the default display before the first action needs it. Without Screen Recording it does nothing, so
     /// starting the MCP server never asks for it.
     func warmUp() async {
@@ -1513,6 +1515,11 @@ final class ChangeWatcher: NSObject, SCStreamOutput, @unchecked Sendable {
             if left > 0 { try? await Task.sleep(for: .seconds(left)) }
         }
         lock.withLock { history.freeze(at: Date()) }
+    }
+
+    /// Frames since `start`, and its late effects, belong to an action no settle will follow.
+    func actionSkippedSettle(since start: Date) {
+        lock.withLock { history.skippedSettle(since: start, at: Date()) }
     }
 
     /// Waits for a fresh stream's first frame, which is its baseline and not a change.

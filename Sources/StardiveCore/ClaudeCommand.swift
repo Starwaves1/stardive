@@ -29,6 +29,8 @@ public enum ClaudeCommand {
     - Every message from the user comes with a current screenshot of the display holding the frontmost window, \
     or "(screen unchanged)" when you've already seen it. Don't call screenshot again unless you've acted since.
     - Each action returns a fresh screenshot, or "Screen unchanged"; look at it before the next action.
+    - In a sequence you know (click a field then type, or several drawings), you may pass screenshot: false on every step \
+    but the last, whose screenshot shows the result. Look before anything hard to undo.
     - Prefer keyboard shortcuts and open_app/open_url over hunting with the mouse.
     - Don't add waits after actions: each action already waits for the screen to settle and says how long it \
     took. Use wait only for things that load slowly on purpose.

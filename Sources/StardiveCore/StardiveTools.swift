@@ -10,7 +10,8 @@ public struct ToolOutput: Sendable, Equatable {
     }
 }
 
-/// The MCP tool surface: argument validation, pixel→point mapping, and a fresh screenshot after every action but `say`.
+/// The MCP tool surface: argument validation, pixel→point mapping, and a fresh screenshot after every action but `say` and
+/// those that pass `screenshot: false`.
 public struct StardiveTools: Sendable {
     let desktop: any Desktop
     let overlay: any Overlay
@@ -31,6 +32,8 @@ public struct StardiveTools: Sendable {
     static let inputTools: Set<String> = ["click", "type", "key", "scroll", "drag", "open_app", "open_url"]
     /// Tools that wait while the user talks and fail while a request waits for the user: input, and window moves that steal focus or switch Spaces.
     static let gatedTools = inputTools.union(["move_window", "set_fullscreen"])
+    /// Tools that take `screenshot: false`, for the steps of a known sequence before its last: no settling, no screenshot.
+    static let skippableScreenshotTools: Set<String> = ["click", "type", "key", "scroll", "drag", "draw_shape", "draw_text", "clear_drawings"]
 
     /// `settle`: how long a drawing gets to reach the screen before its screenshot. Measured 2026-12-26 on a busy Mac: at
     /// 35 ms most screenshots missed the drawing, at 90 ms one in 14 did, at 120 ms none.
@@ -71,10 +74,11 @@ public struct StardiveTools: Sendable {
             "button": .object(["type": "string", "enum": ["left", "right", "middle"]]),
             "count": .object(["type": "integer", "minimum": 1, "maximum": 3, "description": "2 for double-click"]),
             "foreground": foregroundParam,
+            "screenshot": screenshotParam,
         ], ["x", "y"]),
-        tool("type", "Type text into the focused field.", ["text": .object(["type": "string"]), "foreground": foregroundParam], ["text"]),
+        tool("type", "Type text into the focused field.", ["text": .object(["type": "string"]), "foreground": foregroundParam, "screenshot": screenshotParam], ["text"]),
         tool("key", "Press a key or shortcut, e.g. \"return\", \"esc\", \"cmd+s\", \"cmd+shift+t\", \"down\".",
-             ["combo": .object(["type": "string"]), "foreground": foregroundParam], ["combo"]),
+             ["combo": .object(["type": "string"]), "foreground": foregroundParam, "screenshot": screenshotParam], ["combo"]),
         tool("scroll", "Scroll at a point.", [
             "display": displayParam,
             "x": number("x in screenshot pixels"),
@@ -83,11 +87,13 @@ public struct StardiveTools: Sendable {
             "pixels": .object(["type": "integer", "minimum": 1, "maximum": 3000,
                                "description": "how far the content moves, in screenshot pixels; default 400. Read it off the screenshot: a little less than the scrolling area's height shows the next page"]),
             "foreground": foregroundParam,
+            "screenshot": screenshotParam,
         ], ["x", "y", "direction"]),
         tool("drag", "Press at one point, move to another, release.", [
             "display": displayParam,
             "from_x": number("start x"), "from_y": number("start y"),
             "to_x": number("end x"), "to_y": number("end y"),
+            "screenshot": screenshotParam,
         ], ["from_x", "from_y", "to_x", "to_y"]),
         tool("open_app", "Open an app by name, e.g. \"TextEdit\", without taking the user's keyboard focus; your typing and keys then go to it.",
              ["name": .object(["type": "string"])], ["name"]),
@@ -105,6 +111,7 @@ public struct StardiveTools: Sendable {
             "color": .object(["type": "string", "description": "name (red, green, blue, yellow, orange, purple, pink, white, black, gray) or #rrggbb[aa]; default red"]),
             "width": .object(["type": "number", "minimum": 1, "maximum": 30, "description": "stroke in points, default 4"]),
             "fill": .object(["type": ["boolean", "string"], "description": "true for a light fill in the stroke color, or a color"]),
+            "screenshot": screenshotParam,
         ], ["kind", "x", "y"]),
         tool("draw_text", "Write a label on top of the screen that stays like a drawing. (x, y) is its top-left corner. Returns an id.", [
             "display": displayParam,
@@ -114,6 +121,7 @@ public struct StardiveTools: Sendable {
             "color": .object(["type": "string", "description": "text color, default red"]),
             "background": .object(["type": ["boolean", "string"], "description": "backing color, or false for none; default translucent white"]),
             "tail_x": number("optional: x the label's pointer tail aims at"), "tail_y": number("tail y"),
+            "screenshot": screenshotParam,
         ], ["x", "y", "text"]),
         tool("say", "Show the user a short reply in a bubble, wherever it helps. With no x/y it goes beside the mouse pointer (or beside tail_x/tail_y when given). Fades after a reading time; a newer reply replaces it; questions stay until answered. Your plain text replies already show by the pointer, so use this to place words somewhere else.", [
             "display": displayParam,
@@ -124,7 +132,7 @@ public struct StardiveTools: Sendable {
             "color": .object(["type": "string", "description": "text color, default white"]),
             "background": .object(["type": ["boolean", "string"], "description": "bubble color, or false for bare text; default dark"]),
         ], ["text"]),
-        tool("clear_drawings", "Remove everything drawn with draw_shape and draw_text.", [:], []),
+        tool("clear_drawings", "Remove everything drawn with draw_shape and draw_text.", ["screenshot": screenshotParam], []),
         tool("request_connector", "Ask the user to let you use one of the user's claude.ai connectors (Notion, Gmail, Google Calendar, Drive…) when it would be faster than the web UI. The user answers this session / always / no; if the user allows it, Stardive restarts the task with it. End your turn after asking.", [
             "name": .object(["type": "string", "description": "the connector, e.g. Notion"]),
             "reason": .object(["type": "string", "description": "one short line the user'll see: what you need it for"]),
@@ -162,9 +170,15 @@ public struct StardiveTools: Sendable {
         if name == "request_connector" { return await requestConnector(args) }
         if name == "request_claude_code" { return await requestClaudeCode(args) }
         if name == "end_call" { return await endCall(args) }
+        let skipScreenshot = Self.skippableScreenshotTools.contains(name) && args["screenshot"] == .bool(false)
         do {
             if Self.gatedTools.contains(name) { try await waitWhileHeTalks() }
             var display = try await target(name, args)
+            if skipScreenshot {
+                let summary = try await performUnwatched(name, args, &display)
+                log(summary)
+                return ToolOutput(content: [.object(["type": "text", "text": .string("\(summary).")])], isError: false)
+            }
             if Self.inputTools.contains(name) {
                 await desktop.actionWillStart(display: display.id)
                 // That can take half a second: the user may have started talking since.
@@ -332,6 +346,21 @@ public struct StardiveTools: Sendable {
         let display = displays.first { $0.id == w.display }.map(describe) ?? "no display"
         let b = w.bounds
         return "\(w.app) \"\(w.title)\" on \(display) at (\(Int(b.minX)), \(Int(b.minY))) \(Int(b.width))x\(Int(b.height))\(w.fullscreen ? ", full screen" : "")"
+    }
+
+    /// Performs a step without settling after it. `actionWillStart` is left out too: it freezes the animation history until a settle,
+    /// and none comes. An input is reported once it ends, however it ends, so its effects don't pass for animation later.
+    private func performUnwatched(_ name: String, _ args: [String: JSONValue], _ display: inout DisplayInfo) async throws -> String {
+        guard Self.inputTools.contains(name) else { return try await perform(name, args, &display) }
+        let start = Date()
+        do {
+            let summary = try await perform(name, args, &display)
+            await desktop.actionSkippedSettle(since: start)
+            return summary
+        } catch {
+            await desktop.actionSkippedSettle(since: start)
+            throw error
+        }
     }
 
     private func perform(_ name: String, _ args: [String: JSONValue], _ display: inout DisplayInfo) async throws -> String {
@@ -623,6 +652,11 @@ public struct StardiveTools: Sendable {
     static let foregroundParam: JSONValue = .object([
         "type": "boolean",
         "description": "default false. Set true to force activated foreground input if background delivery didn't take effect",
+    ])
+
+    static let screenshotParam: JSONValue = .object([
+        "type": "boolean",
+        "description": "false to skip waiting for settle and taking a screenshot (use only on intermediate steps of a multi-action or multi-drawing batch; default true)",
     ])
 
     private static func number(_ description: String) -> JSONValue {
