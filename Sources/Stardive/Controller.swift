@@ -86,7 +86,7 @@ final class Controller: ObservableObject {
     private let approvals: any ApprovalClassifier = ClaudeApprovalClassifier()
     /// claude's id for the running conversation, for --resume.
     private var sessionID: String?
-    private static let pruning = DispatchQueue(label: "dev.stardive.transcripts", qos: .utility)
+    private static let archiving = DispatchQueue(label: "dev.stardive.transcripts", qos: .utility)
     /// What to send in a fresh session if a resume fails before claude starts.
     private var resumeFallback: String?
     var grants: Grants { conductor.grants }
@@ -187,7 +187,7 @@ final class Controller: ObservableObject {
 
     func start() {
         RunFiles().sweep()
-        pruneTranscripts()
+        archiveTranscripts()
         apply(settings)
         refreshUsage()
         refreshConnectors()
@@ -347,16 +347,16 @@ final class Controller: ObservableObject {
         drawings.hideCursor()
         InputReset.releaseHeld()
         InputReset.endWakes()
-        pruneTranscripts()
+        archiveTranscripts()
     }
 
-    /// Deletes old sessions' transcripts off the main thread. The time and the session to spare are taken now, so
-    /// a session that starts or changes while this waits its turn is never old enough to delete.
-    private func pruneTranscripts() {
-        guard TranscriptPruner.isEnabled() else { return }
+    /// Archives old sessions' transcripts, without their images, off the main thread. The time and the session to spare are taken now, so
+    /// a session that starts or changes while this waits its turn is never old enough to archive.
+    private func archiveTranscripts() {
+        guard TranscriptArchiver.isEnabled() else { return }
         let (now, current) = (Date(), sessionID)
-        Self.pruning.async {
-            guard let line = TranscriptPruner().prune(protecting: current, now: now).line else { return }
+        Self.archiving.async {
+            guard let line = TranscriptArchiver().run(protecting: current, now: now).line else { return }
             StardiveLog.shared.write("app", line)
         }
     }
